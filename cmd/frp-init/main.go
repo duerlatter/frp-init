@@ -57,12 +57,12 @@ func main() {
 	}
 	// 卸载必须在配置文件损坏或已丢失时仍可执行，因此不依赖配置加载。
 	if mode != "uninstall" {
-		config, err := config.LoadConfig(configPath)
+		loadConfig, err := config.LoadConfig(configPath)
 		if err != nil {
-			slog.Error("load config", "error", err)
+			slog.Error("load loadConfig", "error", err)
 			os.Exit(1)
 		}
-		runner.Config = config
+		runner.Config = loadConfig
 	}
 	if err := runner.Run(ctx, mode); err != nil {
 		slog.Error("frp-init failed", "mode", mode, "error", err)
