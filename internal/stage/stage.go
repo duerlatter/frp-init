@@ -12,8 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"frp-init/internal/config"
 	"frp-init/internal/fileops"
-	"frp-init/internal/firstboot"
+	"frp-init/internal/units"
 )
 
 // Options 指定镜像注入所需的 rootfs、arm64 程序和配置服务器参数。
@@ -52,7 +53,7 @@ func Stage(o Options) error {
 	if _, err = os.Stat(filepath.Join(root, "etc", "os-release")); err != nil {
 		return fmt.Errorf("rootfs must contain etc/os-release: %w", err)
 	}
-	if err = (firstboot.Config{ServerBaseURL: o.ServerBaseURL}).Validate(); err != nil {
+	if err = (config.Config{ServerBaseURL: o.ServerBaseURL}).Validate(); err != nil {
 		return err
 	}
 	// 先校验所有输入，再开始写 rootfs，避免架构错误造成部分注入。
@@ -64,7 +65,7 @@ func Stage(o Options) error {
 	if err != nil {
 		return fmt.Errorf("frpc: %w", err)
 	}
-	config := firstboot.Config{ServerBaseURL: strings.TrimRight(o.ServerBaseURL, "/")}
+	deviceConfig := config.Config{ServerBaseURL: strings.TrimRight(o.ServerBaseURL, "/")}
 	var caPEM []byte
 	if o.CACert != "" {
 		caPEM, err = os.ReadFile(o.CACert)
@@ -74,17 +75,17 @@ func Stage(o Options) error {
 		if !x509.NewCertPool().AppendCertsFromPEM(caPEM) {
 			return errors.New("CA file must contain a valid PEM certificate")
 		}
-		config.CACertFile = "/etc/frp-init/ca.pem"
+		deviceConfig.CACertFile = "/etc/frp-init/ca.pem"
 	}
-	b, err := json.MarshalIndent(config, "", "  ")
+	b, err := json.MarshalIndent(deviceConfig, "", "  ")
 	if err != nil {
 		return err
 	}
 	items := []stagedFile{
 		{"usr/local/bin/frp-init", initData, 0755},
 		{"usr/local/bin/frpc", frpcData, 0755},
-		{"etc/frp-init/config.json", append(b, '\n'), 0600},
-		{"etc/systemd/system/frp-init-firstrun.service", []byte(firstboot.FirstRunUnit), 0644},
+		{strings.TrimPrefix(config.Path, "/"), append(b, '\n'), 0600},
+		{"etc/systemd/system/frp-init-firstrun.service", []byte(units.FirstRunUnit), 0644},
 	}
 	if caPEM != nil {
 		items = append(items, stagedFile{"etc/frp-init/ca.pem", caPEM, 0644})

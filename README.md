@@ -4,6 +4,10 @@
 
 **新镜像不生成、复制或执行首启/刷新/卸载 Shell 脚本。**`script/firstboot/firstrun.sh`、`firstboot.sh`、`firstboot_uninstall.sh` 仅保留作旧流程参考。Go 程序仍会写入 systemd 的 `.service`/`.timer` 声明文件；这些不是 Shell 脚本。
 
+## 项目目录
+
+`cmd/frp-init/` 与 `cmd/stage-image/` 分别是设备端和镜像注入端入口；`internal/device/` 实现设备生命周期，`internal/stage/` 负责 rootfs 注入。两端共用 `internal/config/` 的镜像配置格式、`internal/units/` 的 systemd 模板及 `internal/fileops/` 的原子文件操作。`script/host/` 是宿主机操作脚本，`script/firstboot/` 仅保留旧流程参考。源码包名及目录调整不改变设备端安装路径、配置协议或已有状态文件。
+
 ## 0. 部署前确认
 
 以下安装命令针对 **Ubuntu 22.04.4 LTS 宿主机**，在 Bash 中以普通用户运行；镜像注入阶段需要 `sudo` 和可用的 loop/mount 能力。先安装本教程实际使用的工具，并检查发行版、权限和空闲 loop 设备：
@@ -450,7 +454,9 @@ fi
 | `frp-init-firstrun.service` → `frp-init firstrun` | 生成一次 `zcckj-` 加 24 位标识的主机名、`user_...` sudo 用户及两组密码；设置主机名、`Asia/Shanghai`、SSH 密码登录和禁止 root SSH 登录、keepalive、`ll` 别名；必要时安装 SSH/sudo；写入并启用 `firstboot.timer`。 | 写 `/var/lib/frp-init/firstrun.done`，禁用自身服务。失败时 systemd 间隔约 1 分钟重试，复用已保存的凭证；重入时可修复缺失的首启 timer。单次服务超时 30 分钟。 |
 | `firstboot.timer` → `firstboot.service` → `frp-init firstboot` | 定时器启用 **30 秒后**首次触发，之后按上次服务**结束**时间约每 1 分钟重试；向 `/api/config/init` 拉取 TOML，写 `/etc/frp/frpc.toml`（`0600`），安装并检查 `frpc.service`，再启用刷新定时器。 | FRPC 活跃且刷新定时器启用后写 `/etc/frp/.firstboot_done`，清理临时凭证与首启单元。单次 HTTP 最多 3 次、间隔 3 秒；缺少原凭证时直接报错，不生成新身份。单次服务超时 10 分钟。 |
 | `refresh_frpc_config.timer` → `.service` → `frp-init refresh` | 开机后和每日触发，最多随机延迟 1 小时；向 `/api/config/update` 拉取 TOML。内容不变则不重启；变更前写 `.bak` 与 `.refresh_pending`，再原子替换、重启并检查 FRPC。 | 失败时回滚旧配置；未完成的事务在下次请求前先恢复并检查服务。单次 HTTP 最多 5 次、间隔 10 秒；服务失败后每 15 分钟重试，成功后仍按开机/每日计划运行。单次服务超时 10 分钟。 |
-| 管理员执行 `frp-init uninstall` | 停用相关 systemd 单元，删除本工具安装的程序、FRPC 配置、连接参数、临时凭证、完成标记和部分别名文件。 | 重复卸载允许文件已不存在；若无法确认仍存在的单元已停止，则报错并保留程序文件，待修复后重试。 |
+| 管理员执行 `frp-init uninstall` | 停用相关 systemd 单元，删除本工具安装的程序、FRPC 配置、连接参数、临时凭证、完成标记与别名文件，并移除系统 Shell 启动文件中本工具的加载段。 | 重复卸载允许文件已不存在；若无法确认仍存在的单元已停止，或无法安全移除加载段，则报错并保留程序文件，待修复后重试。 |
+
+`firstrun` 在 `/etc/profile.d/frp-init-aliases.sh` 定义 `ll='ls -l --color=auto'`，并在 `/etc/profile` 与 `/etc/bash.bashrc` 加入可回滚的加载段，使所有用户（包括 root）的**新登录与新启动的交互式 Bash**可用。已有终端需重新登录或启动新的 Bash；非交互命令、其他 Shell 不在此保证范围内，用户自己的启动文件仍可覆盖系统别名。升级已完成首启的设备后，可运行 `sudo /usr/local/bin/frp-init firstrun` 补齐加载段；该命令不会重新生成凭证。卸载仅移除本工具标记的加载段，保留管理员的其他 Shell 配置。
 
 新主机名将 6 字节 MAC、Unix 毫秒时间戳和 10 字节密码学随机数混合，经 SHA-256 后取前 18 字节，使用无填充 URL-safe Base64 编码并转为小写；不符合 DNS 主机名字符规则时重新取随机数。此规则使碰撞概率极低，但离线生成不能保证绝对零碰撞。没有可用 MAC 时首次生成凭证会失败并等待重试；已保存的旧版 `zcckj-xxxx` 主机名保持不变。
 

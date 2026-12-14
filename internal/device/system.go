@@ -1,5 +1,5 @@
-// Package firstboot 的系统适配层封装文件、外部命令和可替换的测试依赖。
-package firstboot
+// Package device 的系统适配层封装文件、外部命令和可替换的测试依赖。
+package device
 
 import (
 	"bytes"
@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"frp-init/internal/config"
 	"frp-init/internal/fileops"
 )
 
@@ -32,7 +33,7 @@ type CommandFunc func(context.Context, string, string, ...string) (string, error
 // Runner 汇集设备端命令所需的配置和系统依赖；可替换字段用于隔离测试环境。
 type Runner struct {
 	// Config 指定配置服务器及可选 CA。
-	Config Config
+	Config config.Config
 	// Root 将设备绝对路径映射到临时 rootfs；正式运行时为根目录。
 	Root string
 	// Command 可替换系统命令执行器，留空时调用真实程序。

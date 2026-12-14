@@ -1,5 +1,5 @@
-// Package firstboot 在此集中保存由镜像注入或设备首启生成的 systemd 模板。
-package firstboot
+// Package units 保存由镜像注入或设备首启生成的 systemd 模板。
+package units
 
 // FirstRunUnit 在通用镜像中启用，首次启动时调用 Go 程序进行本地初始化。
 const FirstRunUnit = `[Unit]
@@ -21,8 +21,8 @@ User=root
 WantedBy=multi-user.target
 `
 
-// firstBootUnit 拉取首次 FRPC 配置；由定时器触发而非开机常驻。
-const firstBootUnit = `[Unit]
+// FirstBootUnit 拉取首次 FRPC 配置；由定时器触发而非开机常驻。
+const FirstBootUnit = `[Unit]
 Description=Fetch initial FRPC configuration
 After=network-online.target
 Wants=network-online.target
@@ -34,8 +34,8 @@ TimeoutStartSec=10min
 User=root
 `
 
-// firstBootTimer 在启用后触发，并按上次服务结束时间持续重试直到成功停用。
-const firstBootTimer = `[Unit]
+// FirstBootTimer 在启用后触发，并按上次服务结束时间持续重试直到成功停用。
+const FirstBootTimer = `[Unit]
 Description=Retry FRPC firstboot until complete
 
 [Timer]
@@ -50,8 +50,8 @@ Unit=firstboot.service
 WantedBy=timers.target
 `
 
-// frpcUnit 管理长驻 FRPC 客户端，异常退出后自动重启。
-const frpcUnit = `[Unit]
+// FRPCUnit 管理长驻 FRPC 客户端，异常退出后自动重启。
+const FRPCUnit = `[Unit]
 Description=FRP Client
 After=network-online.target
 Wants=network-online.target
@@ -69,8 +69,8 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 `
 
-// refreshUnit 仅在首启完成标记存在时允许执行配置刷新。
-const refreshUnit = `[Unit]
+// RefreshUnit 仅在首启完成标记存在时允许执行配置刷新。
+const RefreshUnit = `[Unit]
 Description=Update FRPC configuration
 After=network-online.target
 Wants=network-online.target
@@ -87,8 +87,8 @@ TimeoutStartSec=10min
 User=root
 `
 
-// refreshTimer 同时覆盖开机后与每日刷新，错过日历触发时会补跑。
-const refreshTimer = `[Unit]
+// RefreshTimer 同时覆盖开机后与每日刷新，错过日历触发时会补跑。
+const RefreshTimer = `[Unit]
 Description=Refresh FRPC config daily and after boot
 
 [Timer]

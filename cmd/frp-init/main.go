@@ -10,7 +10,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"frp-init/internal/firstboot"
+	"frp-init/internal/config"
+	"frp-init/internal/device"
 )
 
 // main 校验子命令与 root 权限；只读 status 不加载配置或进入变更流程。
@@ -20,7 +21,7 @@ func main() {
 		os.Exit(2)
 	}
 	mode := os.Args[1]
-	configPath := firstboot.ConfigPath
+	configPath := config.Path
 	if mode == "status" {
 		if len(os.Args) != 2 {
 			_, _ = fmt.Fprintln(os.Stderr, "usage: frp-init status")
@@ -35,7 +36,7 @@ func main() {
 		slog.Error("frp-init must run as root")
 		os.Exit(1)
 	}
-	runner := firstboot.NewRunner()
+	runner := device.NewRunner()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if mode == "status" {
@@ -56,7 +57,7 @@ func main() {
 	}
 	// 卸载必须在配置文件损坏或已丢失时仍可执行，因此不依赖配置加载。
 	if mode != "uninstall" {
-		config, err := firstboot.LoadConfig(configPath)
+		config, err := config.LoadConfig(configPath)
 		if err != nil {
 			slog.Error("load config", "error", err)
 			os.Exit(1)

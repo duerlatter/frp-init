@@ -1,5 +1,5 @@
-// Package firstboot 的网络适配层负责设备标识、HTTPS 请求和 FRPC TOML 校验。
-package firstboot
+// Package device 的网络适配层负责设备标识、HTTPS 请求和 FRPC TOML 校验。
+package device
 
 import (
 	"context"

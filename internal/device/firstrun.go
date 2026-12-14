@@ -1,5 +1,5 @@
-// Package firstboot 的首次运行流程在设备本地配置账号、SSH 和后续首启任务。
-package firstboot
+// Package device 的首次运行流程在设备本地配置账号、SSH 和后续首启任务。
+package device
 
 import (
 	"context"
@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"frp-init/internal/units"
 )
 
 // FirstRun 幂等执行一次本地初始化；成功标记只在全部配置完成后写入。
@@ -18,6 +20,9 @@ func (r *Runner) FirstRun(ctx context.Context) error {
 		return err
 	}
 	if complete {
+		if err := r.ensureGlobalAlias(); err != nil {
+			return err
+		}
 		bootComplete, err := r.marker(FirstBootMarker)
 		if err != nil {
 			return err
@@ -96,7 +101,7 @@ func (r *Runner) FirstRun(ctx context.Context) error {
 	if err = r.write("/etc/ssh/sshd_config.d/00-frp-init.conf", []byte("PasswordAuthentication yes\nPermitRootLogin no\nClientAliveInterval 60\nClientAliveCountMax 10\nTCPKeepAlive yes\n"), 0644); err != nil {
 		return err
 	}
-	if err = r.write("/etc/profile.d/frp-init-aliases.sh", []byte("alias ll='ls -l --color=auto'\n"), 0644); err != nil {
+	if err = r.ensureGlobalAlias(); err != nil {
 		return err
 	}
 	if _, err = r.command(ctx, "", "/usr/sbin/sshd", "-t"); err != nil {
@@ -152,10 +157,10 @@ func (r *Runner) disableFirstRunUnit(ctx context.Context) error {
 
 func (r *Runner) enableFirstBootTimer(ctx context.Context) error {
 	// 由 Go 生成调用自身的 service/timer，不再依赖 firstboot.sh。
-	if err := r.write("/etc/systemd/system/firstboot.service", []byte(firstBootUnit), 0644); err != nil {
+	if err := r.write("/etc/systemd/system/firstboot.service", []byte(units.FirstBootUnit), 0644); err != nil {
 		return err
 	}
-	if err := r.write("/etc/systemd/system/firstboot.timer", []byte(firstBootTimer), 0644); err != nil {
+	if err := r.write("/etc/systemd/system/firstboot.timer", []byte(units.FirstBootTimer), 0644); err != nil {
 		return err
 	}
 	if err := r.systemctl(ctx, "daemon-reload"); err != nil {

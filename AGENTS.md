@@ -7,7 +7,8 @@
 - **目录职责**：
   - `cmd/frp-init/`：设备端 `firstrun`、`firstboot`、`refresh`、`uninstall`、只读 `status` 命令入口。
   - `cmd/stage-image/`：向已挂载的 Raspberry Pi OS rootfs 注入程序、配置和 systemd 单元的命令入口；不负责解析镜像文件。
-  - `internal/firstboot/`：设备端凭证、配置获取、首启、刷新、回滚、卸载及状态检查。
+  - `internal/device/`：设备端凭证、首启、刷新、回滚、卸载及状态检查。
+  - `internal/config/`：镜像与设备端共用的连接配置格式、校验和读取；`internal/units/`：共用的 systemd 单元模板。
   - `internal/stage/`：镜像注入与托管文件校验；`internal/fileops/`：两端共用的原子文件操作。
   - `script/host/`：宿主机镜像处理脚本；`script/firstboot/`：旧流程参考脚本，新镜像不执行它们。
 - 部署流程、镜像操作及目标设备验收要求以 `README.md` 为准；修改相关行为前先核对对应源码和文档。

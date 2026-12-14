@@ -3,7 +3,7 @@
     <option name="myName" value="Project Default" />
     <inspection_tool class="GoDfaErrorMayBeNotNil" enabled="true" level="WARNING" enabled_by_default="true">
       <methods>
-        <method importPath="frp-init/internal/firstboot" receiver="*Runner" name="Status" />
+        <method importPath="frp-init/internal/device" receiver="*Runner" name="Status" />
       </methods>
     </inspection_tool>
     <inspection_tool class="GoResourceLeak" enabled="true" level="WARNING" enabled_by_default="true">
