@@ -11,14 +11,14 @@
 ```bash
 set -euo pipefail
 sudo apt-get update
-sudo apt-get install -y build-essential ca-certificates curl coreutils file gzip mount tar util-linux xz-utils
+sudo apt-get install -y build-essential ca-certificates coreutils curl file findutils grep gzip mawk mount psmisc python3 tar udev util-linux xz-utils
 
 . /etc/os-release
 [[ "$ID" == ubuntu && "$VERSION_ID" == 22.04 ]]
 printf '%s %s\n' "$ID" "$VERSION_ID"
 sudo -v
 sudo losetup -f                            # 应输出可用的 /dev/loopN
-command -v curl file losetup lsblk mount mountpoint sha256sum tar xz
+command -v awk blockdev curl file flock fuser losetup lsblk mount mountpoint python3 readlink sha256sum tar udevadm xargs xz
 ```
 
 `go.mod` 的 `go 1.23.3` 是**最低工具链版本**，不要求精确安装 1.23.3。下面按宿主机的 `x86_64`/`aarch64` 架构选择 **Go 1.27.5** 官方包，校验官方 SHA256 后安装到当前用户的 `$HOME/.local/opt/go1.27.5`，不替换系统已有 Go。整块命令可重复运行：已有目标目录时只验证版本，绝不在旧目录上解压。
@@ -66,7 +66,7 @@ go version
 go env GOOS GOARCH
 ```
 
-校验值与安装方式以 [Go 官方下载页](https://go.dev/dl/)和[安装说明](https://go.dev/doc/install)为准；Ubuntu 工具包可在 [Jammy 软件包目录](https://packages.ubuntu.com/jammy/util-linux)与 [mount 包页面](https://packages.ubuntu.com/jammy/mount)核对。若目标目录已存在但版本检查失败，请先检查该目录，**不要**在其上重复解压。后续第 1 节命令继续在项目根目录执行。Windows 可以用于开发和交叉编译，但不能直接运行镜像注入步骤。
+校验值与安装方式以 [Go 官方下载页](https://go.dev/dl/)和[安装说明](https://go.dev/doc/install)为准；Ubuntu 工具包可在 [Jammy 软件包目录](https://packages.ubuntu.com/jammy/util-linux)、[mount 包页面](https://packages.ubuntu.com/jammy/mount)与 [psmisc 包页面](https://packages.ubuntu.com/jammy/psmisc)核对。若目标目录已存在但版本检查失败，请先检查该目录，**不要**在其上重复解压。后续第 1 节命令继续在项目根目录执行。Windows 可以用于开发和交叉编译，但不能直接运行镜像注入步骤。
 
 此外还需确认以下部署材料和服务：
 
@@ -82,7 +82,7 @@ go env GOOS GOARCH
 
 ```bash
 set -euo pipefail
-PROJECT_DIR=/absolute/path/to/frp-init  # 修改为本机项目根目录
+PROJECT_DIR=/opt/frp-init  # 修改为本机项目根目录
 cd "$PROJECT_DIR"
 test -x "$HOME/.local/opt/go1.27.5/bin/go"
 export PATH="$HOME/.local/opt/go1.27.5/bin:$PATH"
@@ -137,152 +137,304 @@ cat build/build-artifacts.sha256
 
 ## 2. 复制镜像、确认分区并注入
 
-如果下载的是 `.img.xz`，先执行 `xz -dk /path/to/raspios-lite-arm64.img.xz`，取得 `.img`。保留原始镜像，只操作副本：
+本节处理的是**本机 `.img` 文件与 `/dev/loopN` 虚拟磁盘**，不需要插入待烧录的 U 盘或 microSD 读卡器；物理目标盘留到第 3 节识别。先将 `SOURCE_IMAGE` 改为实际下载文件的绝对路径，支持 `.img.xz` 或 `.img`。命令会检查源文件，展示压缩包的解压后大小及可用空间，然后只创建工作副本 `build/frp-pi.img`；若该文件已存在，立即停止而不覆盖。请确保 `build/` 可用空间至少覆盖解压后的镜像及后续压缩所需空间。
 
 ```bash
-cp -- /path/to/raspios-lite-arm64.img build/frp-pi.img
-mkdir -p build/mnt
-```
-
-下面整块命令在项目根目录的 **Bash** 中执行。它会列出镜像分区，要求人工输入已确认的 **rootfs 分区路径**；常见的第 2 分区只是示例，不要盲选。无论注入成功还是失败，退出时都会先卸载 rootfs，再释放 loop 设备；若卸载失败，则不会继续释放 loop 设备，需按错误信息人工处理。
-
-```bash
+if bash <(cat <<'FRP_COPY_BASH'
+set -euo pipefail
+SOURCE_IMAGE='/opt/tools/2026-12-10-raspios-trixie-arm64-lite.img'
+# 如果下载的是 .img.xz，将上行改为 SOURCE_IMAGE='/absolute/path/to/raspios-lite-arm64.img.xz'
 (
   set -euo pipefail
+  [[ -s "$SOURCE_IMAGE" ]] || { echo "源镜像不存在或为空：$SOURCE_IMAGE" >&2; exit 1; }
+  mkdir -p build
+  case "$SOURCE_IMAGE" in
+    *.img.xz) xz -t -- "$SOURCE_IMAGE"; xz -l -- "$SOURCE_IMAGE" ;;
+    *.img) file -- "$SOURCE_IMAGE"; stat -c '%s bytes' -- "$SOURCE_IMAGE" ;;
+    *) echo '源文件必须是 .img 或 .img.xz' >&2; exit 1 ;;
+  esac
+  df -h -- build
+  if [[ -e build/frp-pi.img || -L build/frp-pi.img ]]; then
+    echo 'build/frp-pi.img 已存在；先检查或另行备份，不自动覆盖' >&2
+    exit 1
+  fi
+  TMP_IMAGE="$(mktemp "$PWD/build/.frp-pi.img.XXXXXX")"
+  trap 'rm -f -- "$TMP_IMAGE"' EXIT
+  case "$SOURCE_IMAGE" in
+    *.img.xz) xz -dc -- "$SOURCE_IMAGE" > "$TMP_IMAGE" ;;
+    *.img) cp -- "$SOURCE_IMAGE" "$TMP_IMAGE"; cmp -s -- "$SOURCE_IMAGE" "$TMP_IMAGE" ;;
+  esac
+  test -s "$TMP_IMAGE"
+  ln -- "$TMP_IMAGE" "$PWD/build/frp-pi.img"  # 目标已存在时失败
+  sha256sum build/frp-pi.img
+)
+mkdir -p build/mnt
+FRP_COPY_BASH
+); then
+  echo '工作镜像已准备：build/frp-pi.img'
+else
+  echo '工作镜像创建失败；SSH 会话仍在，请根据上方错误处理' >&2
+fi
+```
+
+下面整块命令仍在项目根目录的 **Bash** 中执行。外层通过独立的 `bash` 运行，避免将 `set -euo pipefail` 施加到当前 SSH 登录 Shell：即使某项检查、输入或注入失败，也只退出子进程并保留 SSH 会话。失败时会显示出错的子脚本行号和命令，不能仅凭最后的“退出码 1”判断原因。`losetup` 把工作镜像映射成 `/dev/loopN`，`udevadm settle` 等待分区设备就绪；随后 `lsblk` 列出该镜像的设备路径、分区、文件系统、标签和大小。人工选择属于**本次 loop** 的 rootfs 分区（Raspberry Pi OS Lite 通常为 ext4），先只读挂载并检查 `/etc/os-release`，再以读写方式挂载进行注入。`/dev/loopN` **不是 U 盘**，不得在第 3 节用作烧录目标。失败退出时先卸载 rootfs，再释放 loop；卸载失败则保留 loop 并报错。
+
+```bash
+if bash <(cat <<'FRP_STAGE_BASH'
+set -euo pipefail
+(
+  set -Eeuo pipefail
+  trap 'rc=$?; printf "注入失败：子脚本第 %d 行，命令：%s（退出码 %d）\n" "$LINENO" "$BASH_COMMAND" "$rc" >&2' ERR
   ROOTFS="$PWD/build/mnt"
+  IMAGE="$PWD/build/frp-pi.img"
+  SERVER_BASE='https://p.ckj.ink'  # 改为已验证兼容的实际 HTTPS 源地址
   LOOP=""
 
+  [[ -s "$IMAGE" ]] || {
+    echo "工作镜像不存在或为空：$IMAGE；请先在项目根目录执行本节的镜像复制步骤" >&2
+    exit 1
+  }
+  test -x build/stage-image
+  test -s build/frp-init-linux-arm64
+  test -s assets/frpc-linux-arm64
+  [[ ! -L "$ROOTFS" ]] || { echo "挂载点不能是符号链接：$ROOTFS" >&2; exit 1; }
   if mountpoint -q "$ROOTFS"; then
     echo "挂载点已被占用：$ROOTFS" >&2
     exit 1
   fi
+  if [[ -n "$(sudo losetup -j "$IMAGE")" ]]; then
+    echo "镜像已有 loop 映射，请先检查并清理：$IMAGE" >&2
+    exit 1
+  fi
+  if sudo losetup -l -n -O BACK-FILE | grep -Fq -- "$IMAGE (deleted)"; then
+    echo "发现映射到已删除工作镜像的残留 loop：$IMAGE" >&2
+    sudo losetup -l -O NAME,BACK-FILE
+    exit 1
+  fi
   cleanup() {
+    local status=$?
+    trap - EXIT
     if mountpoint -q "$ROOTFS"; then
       sudo umount "$ROOTFS" || {
         echo "卸载失败；保留 loop 设备，请先检查占用进程" >&2
-        return 1
+        exit 1
       }
     fi
-    if [[ -n "$LOOP" ]]; then sudo losetup -d "$LOOP"; fi
+    if [[ -n "$LOOP" ]]; then
+      sudo losetup -d "$LOOP" || { echo "释放 loop 设备失败：$LOOP" >&2; exit 1; }
+    fi
+    exit "$status"
   }
   trap cleanup EXIT
 
-  LOOP="$(sudo losetup --find --show --partscan "$PWD/build/frp-pi.img")"
-  lsblk -f "$LOOP"
-  read -r -p "输入已确认的 rootfs 分区路径（例如 ${LOOP}p2）：" ROOT_PART
-  case "$ROOT_PART" in
-    "${LOOP}"p[0-9]*) ;;
-    *) echo "所选分区不属于当前镜像：$ROOT_PART" >&2; exit 1 ;;
-  esac
+  LOOP="$(sudo losetup --find --show --partscan "$IMAGE")"
+  sudo udevadm settle
+  lsblk -o PATH,TYPE,SIZE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINTS "$LOOP"
+  read -r -p "输入已确认的 rootfs 分区路径（例如 ${LOOP}p2）：" ROOT_PART </dev/tty
+  ROOT_PART="$(readlink -f -- "$ROOT_PART")"
   [[ -b "$ROOT_PART" ]] || { echo "不是块设备：$ROOT_PART" >&2; exit 1; }
-  sudo mount "$ROOT_PART" "$ROOTFS"
+  lsblk -nrpo PATH "$LOOP" | grep -Fxq -- "$ROOT_PART" || {
+    echo "所选分区不属于当前镜像：$ROOT_PART" >&2; exit 1;
+  }
+  [[ "$(lsblk -dn -o TYPE "$ROOT_PART")" == part ]] || { echo '所选设备不是分区' >&2; exit 1; }
+  [[ "$(lsblk -dn -o FSTYPE "$ROOT_PART")" == ext4 ]] || { echo '所选分区不是预期的 ext4 rootfs' >&2; exit 1; }
+  sudo mount -o ro "$ROOT_PART" "$ROOTFS"
   sudo test -f "$ROOTFS/etc/os-release"
+  sudo test -d "$ROOTFS/etc/systemd/system"
+  sudo cat "$ROOTFS/etc/os-release"
+  findmnt -T "$ROOTFS" -o SOURCE,TARGET,FSTYPE,OPTIONS
+  sudo umount "$ROOTFS"
+  sudo mount -o rw "$ROOT_PART" "$ROOTFS"
 
   sudo ./build/stage-image \
     -rootfs "$ROOTFS" \
     -frp-init "$PWD/build/frp-init-linux-arm64" \
     -frpc "$PWD/assets/frpc-linux-arm64" \
-    -server-base 'https://config.example.com'
+    -server-base "$SERVER_BASE"
 
   sudo test -x "$ROOTFS/usr/local/bin/frp-init"
   sudo test -x "$ROOTFS/usr/local/bin/frpc"
+  sudo cmp -s -- build/frp-init-linux-arm64 "$ROOTFS/usr/local/bin/frp-init"
+  sudo cmp -s -- assets/frpc-linux-arm64 "$ROOTFS/usr/local/bin/frpc"
   sudo test -L "$ROOTFS/etc/systemd/system/multi-user.target.wants/frp-init-firstrun.service"
+  [[ "$(sudo readlink "$ROOTFS/etc/systemd/system/multi-user.target.wants/frp-init-firstrun.service")" == '../frp-init-firstrun.service' ]]
   [[ "$(sudo stat -c '%a' "$ROOTFS/etc/frp-init/config.json")" == 600 ]]
+  sudo grep -F -- "$SERVER_BASE" "$ROOTFS/etc/frp-init/config.json"
   sync
 )
+if mountpoint -q build/mnt; then echo 'rootfs 仍挂载，停止后续操作' >&2; exit 1; fi
+if [[ -n "$(sudo losetup -j "$PWD/build/frp-pi.img")" ]]; then
+  echo '镜像仍有 loop 映射，停止后续操作' >&2
+  exit 1
+fi
+if sudo losetup -l -n -O BACK-FILE | grep -Fq -- "$PWD/build/frp-pi.img (deleted)"; then
+  echo '仍有映射到已删除工作镜像的 loop，停止后续操作' >&2
+  exit 1
+fi
+FRP_STAGE_BASH
+); then
+  echo '镜像注入与清理检查完成'
+else
+  status=$?
+  printf '镜像注入失败（退出码 %d）；SSH 会话仍在，请查看上方错误并核对挂载和 loop 状态。\n' "$status" >&2
+fi
 ```
 
 **执行前**将示例服务器地址换成兼容服务的实际地址。若使用私有 CA，在 `stage-image` 命令末尾追加 `-ca-cert /path/to/ca.pem`。注入成功后，镜像中应有 `/usr/local/bin/frp-init`、`/usr/local/bin/frpc`、`/etc/frp-init/config.json`（`0600`）、可选的 `/etc/frp-init/ca.pem`，以及预启用的 `frp-init-firstrun.service`；此时**尚无设备身份或密码**。同一 rootfs 的**相同内容**可重复注入；已有托管内容不同时默认拒绝覆盖，升级既有镜像须显式追加 `-replace`。旧镜像不会自动迁移；注入工具拒绝托管路径上的符号链接及其父目录符号链接。不要把宿主机 `/` 传给 `-rootfs`。
 
-升级**尚未启动**的旧镜像：先复制原 `.img` 并按本节挂载，核对当前配置和二进制，按第 1 节重新构建，再以 `-replace` 重新注入，完成上述检查并卸载。运行中的设备不适合通过离线注入升级，应单独安排停机、备份和设备端发布。注入中途发生 I/O 错误时可能留下部分新文件；保留镜像副本，排障后带 `-replace` 重试并重新验收，不要烧录未检查的镜像。
+升级**尚未启动**的旧镜像时，仍须执行上方**完整的 `FRP_STAGE_BASH` 命令块**，而不是在命令块结束后单独调用 `stage-image`：完整命令块会绑定 loop、挂载 rootfs，并在结束时自动卸载。先把块内 `SERVER_BASE` 改为已确认兼容的实际 HTTPS 源地址，再给块内 `sudo ./build/stage-image` 调用追加 `-replace`；该命令的 `-rootfs "$ROOTFS"` 参数必须指向当时**已挂载**的 rootfs，不能传空变量或未挂载的 `build/mnt`。运行中的设备不适合通过离线注入升级，应单独安排停机、备份和设备端发布。注入中途发生 I/O 错误时可能留下部分新文件；保留镜像副本，排障后带 `-replace` 重试并重新验收，不要烧录未检查的镜像。原镜像使用私有 CA 时仍须追加 `-ca-cert /path/to/ca.pem`；省略它会在 `-replace` 模式下移除旧 CA。
+
+如果命令被强制终止，`EXIT` 清理可能没有执行。**已删除的镜像文件仍可能被 loop 占用，此时 `losetup -j 文件路径` 不会列出它。**可在项目根目录运行以下命令：先卸载挂载点，再查看完整 loop 映射；只对其 backing file 为本工作镜像（或其 `(deleted)` 状态）的 loop 手动解除映射。没有残留映射时直接回车跳过。不要对仍挂载或仍有 loop 映射的镜像打包。
 
 ```bash
-# 仅在已确认 rootfs 挂载于 build/mnt 时执行；地址换成兼容服务的实际 HTTPS 源。
-sudo ./build/stage-image \
-  -rootfs "$PWD/build/mnt" \
-  -frp-init "$PWD/build/frp-init-linux-arm64" \
-  -frpc "$PWD/assets/frpc-linux-arm64" \
-  -server-base 'https://config.example.com' \
-  -replace
+if bash <(cat <<'FRP_CLEANUP_BASH'
+set -euo pipefail
+if mountpoint -q build/mnt; then sudo umount build/mnt; fi
+sudo losetup -j "$PWD/build/frp-pi.img"
+sudo losetup -l -O NAME,BACK-FILE
+read -r -p '如有本镜像的残留映射，输入其完整 /dev/loopN 路径；没有则直接回车：' LOOP_CLEANUP </dev/tty
+if [[ -n "$LOOP_CLEANUP" ]]; then
+  [[ "$LOOP_CLEANUP" =~ ^/dev/loop[0-9]+$ ]]
+  LOOP_BACKING="$(sudo cat "/sys/block/${LOOP_CLEANUP##*/}/loop/backing_file")"
+  [[ "$LOOP_BACKING" == "$PWD/build/frp-pi.img" || "$LOOP_BACKING" == "$PWD/build/frp-pi.img (deleted)" ]] || {
+    echo "所选 loop 不属于本工作镜像：$LOOP_BACKING" >&2
+    exit 1
+  }
+  lsblk -p -o PATH,TYPE,MOUNTPOINTS "$LOOP_CLEANUP"
+  [[ -z "$(lsblk -nrpo MOUNTPOINTS "$LOOP_CLEANUP" | grep '[^[:space:]]' || true)" ]] || {
+    echo '仍有已挂载分区；先核对并卸载，暂不释放 loop' >&2
+    exit 1
+  }
+  mapfile -t LOOP_DEVICES < <(lsblk -nrpo PATH "$LOOP_CLEANUP")
+  (( ${#LOOP_DEVICES[@]} > 0 ))
+  if sudo fuser "${LOOP_DEVICES[@]}" >/dev/null 2>&1; then
+    echo 'loop 或其分区仍被进程占用，暂不释放' >&2
+    exit 1
+  fi
+  sudo losetup -d "$LOOP_CLEANUP"
+fi
+! mountpoint -q build/mnt
+[[ -z "$(sudo losetup -j "$PWD/build/frp-pi.img")" ]]
+if sudo losetup -l -n -O BACK-FILE | grep -Fq -- "$PWD/build/frp-pi.img (deleted)"; then
+  echo '仍有已删除工作镜像的残留 loop' >&2
+  exit 1
+fi
+FRP_CLEANUP_BASH
+); then
+  echo '挂载和 loop 清理检查完成'
+else
+  echo '清理未完成；SSH 会话仍在，请根据上方信息处理' >&2
+fi
 ```
-
-原镜像使用私有 CA 时，升级命令仍须追加 `-ca-cert /path/to/ca.pem`；省略它会在 `-replace` 模式下移除旧 CA。执行完毕继续检查权限、启用链接并安全卸载。
-
-如果命令中断，先用 `mountpoint build/mnt` 和 `sudo losetup -j "$PWD/build/frp-pi.img"` 检查是否仍有挂载或 loop 映射；确认卸载并释放后再压缩或烧录。不要对仍挂载的镜像打包。
 
 ## 3. 打包、校验并烧录
 
-确认 rootfs 已卸载且镜像没有残留 loop 映射后，在项目根目录运行：
+本节仅在 **Ubuntu 22.04.4 LTS 宿主机**运行。新增的 `script/host/pack-image.sh` 和 `script/host/burn-image.sh` 不会注入树莓派镜像；它们与 `script/firstboot/` 中仅供参考的旧设备端脚本无关。先完成第 1、2 节，确保 `build/frp-pi.img` 已注入、卸载 rootfs 并释放 loop。脚本从自身位置定位项目根目录，不依赖当前目录；以下仍建议先 `cd /opt/frp-init`。
+
+### 3.1 打包与只读预检
 
 ```bash
-(
-  set -euo pipefail
-  if mountpoint -q build/mnt; then echo 'rootfs 仍挂载，停止打包' >&2; exit 1; fi
-  if [[ -n "$(sudo losetup -j "$PWD/build/frp-pi.img")" ]]; then
-    echo '镜像仍有 loop 映射，停止打包' >&2
-    exit 1
-  fi
-  xz -T0 -k build/frp-pi.img
-  sha256sum build/frp-pi.img.xz > build/frp-pi.img.xz.sha256
-  sha256sum -c build/frp-pi.img.xz.sha256
-)
+cd /opt/frp-init  # 改为本机项目目录
+if bash script/host/pack-image.sh; then
+  echo '打包完成，可进入目标盘识别步骤'
+else
+  echo '打包失败；SSH 会话仍在，请按照上方“下一步”修复后重试' >&2
+fi
 ```
 
-交付 `build/frp-pi.img.xz` 及其 `.sha256` 文件。**Ubuntu 22.04.4 无桌面宿主机**可使用第 0 节已通过 `coreutils` 安装的 `dd`，不依赖图形界面。先用 `lsblk` 人工确认 **整张 microSD 所对应的目标磁盘**，再运行下面的交互式示例。把 `/dev/sdX` 换成实际设备；示例不会自动选择磁盘，且目标磁盘上的原有内容会被覆盖。
+脚本检查工作镜像、残留挂载和 loop；自动寻找**唯一标签为 `rootfs` 的 ext4 分区**，临时只读挂载，检查 `/etc/frp-init/config.json`、`0600` 权限、真实 HTTPS 源地址、已注入的两个程序及 `firstrun` systemd 链接。只读检查完成后先卸载，再释放本次 loop。存在 `build/VALIDATION_ONLY_DO_NOT_FLASH.txt` 或 `https://config.example.com` 时**打包就会停止**，不必等到烧录时才发现。脚本不能验证远程配置服务是否确实返回兼容的 FRPC TOML，部署前仍须联调。
+
+已存在且与当前 `.img` 完全一致的 `.xz`、`.sha256` 会直接复用；不一致时脚本说明原因，只有输入 `REBUILD` 才会将旧文件保存到 `build/.archive-时间-随机值/` 并重建。压缩期间会核对源镜像未变化，发布前校验压缩包、解压内容和 SHA256。失败不自动覆盖旧文件。交付文件为 `build/frp-pi.img.xz` 和 `build/frp-pi.img.xz.sha256`。
+
+仅检查已生成文件、不重新打包：
 
 ```bash
-lsblk -o NAME,SIZE,MODEL,TRAN,MOUNTPOINTS
-(
-  set -euo pipefail
-  TARGET_DISK=/dev/sdX  # 换成上面确认的整盘路径，不是分区路径
-  [[ -b "$TARGET_DISK" && "$(lsblk -dno TYPE "$TARGET_DISK")" == disk ]]
-  if lsblk -nr -o MOUNTPOINT "$TARGET_DISK" | grep -q '[^[:space:]]'; then
-    echo '目标磁盘或其分区仍被挂载，停止烧录' >&2
-    exit 1
-  fi
-  read -r -p "再次输入目标磁盘完整路径以确认覆盖（$TARGET_DISK）：" CONFIRM
-  [[ "$CONFIRM" == "$TARGET_DISK" ]]
-  xz -dc build/frp-pi.img.xz | sudo dd of="$TARGET_DISK" bs=4M status=progress conv=fsync
-  sync
-)
+if bash script/host/pack-image.sh --check; then
+  echo '镜像和压缩包只读预检通过'
+else
+  echo '预检失败；按上方“下一步”处理' >&2
+fi
 ```
 
-另一种选择是安装官方 **Raspberry Pi Imager AppImage**，在无桌面的 x86_64 Ubuntu 上使用其 `--cli` 模式。官方说明它写入后会校验，但命令行模式**不会在覆盖设备前再次询问**。先执行版本检查；如果最新版 AppImage 与 Ubuntu 22.04.4 的本机依赖不兼容，改用上面的 `dd` 流程。下载链接见[官方软件页](https://www.raspberrypi.com/software/)，参数和校验行为见[官方 Imager 文档](https://www.raspberrypi.com/documentation/computers/imager.html)。
+### 3.2 可选：安装 Raspberry Pi Imager
+
+默认烧录方式为 `dd`，**无需安装 Imager**。如需选择 Imager，先在 x86_64 Ubuntu 宿主机运行以下命令；脚本不会自动安装软件，也不会覆盖已有 AppImage。下载地址和 CLI 用法见 [Raspberry Pi 官方软件页](https://www.raspberrypi.com/software/)及[Imager 文档](https://www.raspberrypi.com/documentation/computers/imager.html)。
 
 ```bash
-(
+if bash <(cat <<'FRP_IMAGER_INSTALL_BASH'
 set -euo pipefail
-[[ "$(uname -m)" == x86_64 ]]
+[[ "$(uname -m)" == x86_64 ]] || { echo '此 AppImage 安装示例仅适用 x86_64' >&2; exit 1; }
 sudo apt-get update
-sudo apt-get install -y libfuse2  # Ubuntu 22.04 AppImage 所需的 FUSE 2 兼容库
+sudo apt-get install -y libfuse2
 mkdir -p "$HOME/.local/opt"
-curl --fail --location --retry 3 \
-  --output "$HOME/.local/opt/rpi-imager.AppImage" \
-  'https://downloads.raspberrypi.com/imager/imager_latest_amd64.AppImage'
-chmod 0755 "$HOME/.local/opt/rpi-imager.AppImage"
-"$HOME/.local/opt/rpi-imager.AppImage" --version
-
-# 烧录前再次确认；只传整盘，不传 /dev/sdX1 等分区。
-lsblk -o NAME,SIZE,MODEL,TRAN,MOUNTPOINTS
-(
-  set -euo pipefail
-  TARGET_DISK=/dev/sdX  # 换成实际整盘路径
-  [[ -b "$TARGET_DISK" && "$(lsblk -dno TYPE "$TARGET_DISK")" == disk ]]
-  if lsblk -nr -o MOUNTPOINT "$TARGET_DISK" | grep -q '[^[:space:]]'; then
-    echo '目标磁盘或其分区仍被挂载，停止烧录' >&2
-    exit 1
-  fi
-  read -r -p "再次输入目标磁盘完整路径以确认覆盖（$TARGET_DISK）：" CONFIRM
-  [[ "$CONFIRM" == "$TARGET_DISK" ]]
-  sudo "$HOME/.local/opt/rpi-imager.AppImage" --cli build/frp-pi.img.xz "$TARGET_DISK"
-)
-)
+IMAGER="$HOME/.local/opt/rpi-imager.AppImage"
+if [[ ! -e "$IMAGER" && ! -L "$IMAGER" ]]; then
+  TMP_IMAGER="$(mktemp "$HOME/.local/opt/.rpi-imager.XXXXXX.AppImage")"
+  trap 'rm -f -- "$TMP_IMAGER"' EXIT
+  curl --fail --location --retry 3 --output "$TMP_IMAGER" \
+    'https://downloads.raspberrypi.com/imager/imager_latest_amd64.AppImage'
+  chmod 0755 "$TMP_IMAGER"
+  "$TMP_IMAGER" --version
+  ln -- "$TMP_IMAGER" "$IMAGER"
+fi
+"$IMAGER" --version
+FRP_IMAGER_INSTALL_BASH
+); then
+  echo 'Imager 可用'
+else
+  echo 'Imager 安装失败；可排查后重试，或使用默认 dd' >&2
+fi
 ```
 
-`/dev/sdX` 必须换成确认过的实际整盘路径。**只选择 `dd` 或 Imager 一种写入方式**。不要使用 Imager 的 `--first-run-script` 选项；本项目首启由 Go 与 systemd 完成。校验完成后安全移除 microSD。
+### 3.3 选择 USB 整盘并烧录
 
-插入树莓派后，按基础系统预配置接入网络并启动；本工具不会自动设置 Wi-Fi、以太网、管理账号或 SSH 公钥。
+将目标 U 盘或 microSD 读卡器插入宿主机。脚本会列出带 `/dev/disk/by-id/usb-*` 稳定链接的 **USB 整盘**、容量、型号及序列号；按编号选择，不需要手写或修改 `/dev/sdc`。**分区、`/dev/loopN`、宿主系统盘和无 by-id 链接的设备不可作为目标。**如设备分区已挂载，脚本会停止并列出挂载点；人工核对后手动卸载，脚本不会自动卸载。写入前再次显示目标信息，并要求输入目标整盘的完整解析路径确认。
 
+```bash
+if bash script/host/burn-image.sh; then
+  echo '写入和写后校验完成；请安全移除介质'
+else
+  echo '烧录未完成；SSH 会话仍在，不要将当前介质投入使用。按上方“下一步”处理' >&2
+fi
+```
+
+交互流程：选择 `1`（默认 `dd`）或 `2`（已安装的 Imager）→ 从列表输入 USB 整盘编号 → 核对目标型号、序列号、容量和挂载情况 → 输入完整的目标路径确认。确认前不会写盘。`dd` 会将压缩包解压写入整盘，刷新缓存后只读回**与未压缩镜像完全相同的字节数**，比较 SHA256；Imager 使用 `--cli --sha256` 和其默认的写后校验，不使用 `--disable-verify`、`--enable-writing-system-drives` 或 `--first-run-script`。Imager CLI 本身不进行覆盖确认，必须依赖本脚本的确认步骤。[GNU dd 手册](https://man7.org/linux/man-pages/man1/dd.1.html)
+
+只做镜像与压缩包预检、**不选择或写入 USB**：
+
+```bash
+bash script/host/burn-image.sh --check
+```
+
+### 3.4 常见失败与下一步
+
+| 输出或现象 | 处理方法 |
+| --- | --- |
+| `工作镜像不存在` | 按第 2 节确认源 `.img`、空间和 `build/frp-pi.img`，再执行完整注入命令。 |
+| `rootfs 仍挂载`、`残留 loop`、`清理失败` | 使用 `findmnt -T build/mnt`、`sudo losetup -l -O NAME,BACK-FILE` 核对；只对本镜像映射先卸载、后释放 loop。不要解除其他镜像或系统 loop。 |
+| `验证专用镜像标记`、`占位地址` | 按第 2 节用真实且已验证兼容的 HTTPS 地址**完整挂载并重新注入**；已有托管内容不同时加 `-replace`。验收镜像配置后，人工归档验证标记，再重新打包。不要只删除标记。 |
+| `已有压缩产物不一致` | 核对镜像是否刚更新；确认需要重建时输入 `REBUILD`，旧文件会归档，不会静默覆盖。 |
+| `没有发现 USB 整盘` | 用 `lsblk -p -o PATH,TYPE,TRAN,SIZE,MODEL,SERIAL,MOUNTPOINTS` 和 `ls -l /dev/disk/by-id/usb-*` 核对读卡器、连接线和稳定链接；不改用猜测的 `/dev/sdX`。 |
+| `分区仍有挂载点` | 根据脚本列出的实际挂载点，人工核对后执行 `sudo umount <挂载点>`，再从头运行。 |
+| `容量不足`、`写保护`、`目标变化` | 更换或重新插入介质，从头选择并重新确认；不要复用之前的设备路径。 |
+| `写入失败`、`读回摘要不匹配` | 不使用该介质；检查 `dmesg`、读卡器及 USB 连接，必要时更换介质并重新完整烧录。 |
+
+验证标记仅在**重新注入、核对镜像内真实地址和构建产物、确认服务接口兼容**后才可归档。归档命令不会覆盖旧备份；归档后重新执行 3.1 打包：
+
+```bash
+MARKER=build/VALIDATION_ONLY_DO_NOT_FLASH.txt
+BACKUP="build/VALIDATION_ONLY_DO_NOT_FLASH.checked.$(date -u +%Y%m%dT%H%M%SZ).txt"
+if [[ -e "$MARKER" || -L "$MARKER" ]]; then
+  if [[ -e "$BACKUP" || -L "$BACKUP" ]]; then
+    echo "备份路径已存在，未归档：$BACKUP" >&2
+  elif mv -- "$MARKER" "$BACKUP"; then
+    echo "验证标记已归档：$BACKUP"
+  else
+    echo "归档失败；检查 build/ 权限和空间，标记仍需核对" >&2
+  fi
+fi
+```
+任何脚本失败都只退出其 Bash 子进程，不会主动关闭 SSH；若登录 Shell 自己启用了 `set -e`，请使用上面的 `if bash ...; then ...; else ...; fi` 包装方式，不要 `source` 脚本。压缩包及宿主机读回校验不能替代真实树莓派启动、网络和 HTTPS 配置服务联调验收。
 ## 4. 设备首次启动的完整状态流程
 
 设备端程序路径为 `/usr/local/bin/frp-init`，四个子命令均须由 root 运行，并使用 `/run/frp-init/lock` 串行执行，避免人工命令与定时任务同时修改配置。锁文件留到重启，进程退出时释放文件锁。
@@ -362,3 +514,5 @@ sudo /usr/local/bin/frp-init uninstall
 ## 验证范围
 
 仓库自动化测试通过临时 rootfs、模拟系统命令和模拟 HTTPS 服务验证注入、首启重试、配置校验、刷新回滚、卸载与 systemd 单元调用 Go；Linux 上还验证操作锁。`go test ./...`、`go vet ./...` 和交叉构建只能证明代码与构建流程，**不能替代**在目标 Raspberry Pi OS 镜像及真实设备上对首次启动、断网恢复、定时刷新和配置服务器联通的验收。
+
+2026-12-14 在 Ubuntu 22.04.4 x86_64 宿主机上，以 Raspberry Pi OS Lite arm64 镜像的**未压缩 `.img` 输入分支**完成了一次离线演练：源文件校验与无覆盖复制、loop 分区识别、只读检查 rootfs、注入及相同参数重复注入、文件权限和 systemd 链接核对、先卸载再释放 loop、`xz` 压缩及 SHA256／解压内容校验均通过。还验证了工作镜像或压缩包已存在时会拒绝覆盖，以及第 3 节的验证标记和镜像内占位配置均能阻断烧录。演练使用 `https://config.example.com` 占位地址，产物**不可直接烧录部署**；`.img.xz` 输入分支、`dd`／Imager 实际写盘与写后读回、真实树莓派首启和配置服务器联调未在这次演练中验证。
