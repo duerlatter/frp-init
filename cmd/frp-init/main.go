@@ -16,14 +16,14 @@ import (
 // main 校验子命令与 root 权限；只读 status 不加载配置或进入变更流程。
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: frp-init <firstrun|firstboot|refresh|uninstall> [-config /etc/frp-init/config.json] | frp-init status")
+		_, _ = fmt.Fprintln(os.Stderr, "usage: frp-init <firstrun|firstboot|refresh|uninstall> [-config /etc/frp-init/config.json] | frp-init status")
 		os.Exit(2)
 	}
 	mode := os.Args[1]
 	configPath := firstboot.ConfigPath
 	if mode == "status" {
 		if len(os.Args) != 2 {
-			fmt.Fprintln(os.Stderr, "usage: frp-init status")
+			_, _ = fmt.Fprintln(os.Stderr, "usage: frp-init status")
 			os.Exit(2)
 		}
 	} else {
