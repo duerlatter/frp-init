@@ -37,8 +37,7 @@ func (r *Runner) FirstRun(ctx context.Context) error {
 				return err
 			}
 		}
-		_ = r.systemctl(ctx, "disable", "frp-init-firstrun.service")
-		return nil
+		return r.disableFirstRunUnit(ctx)
 	}
 	slog.Info("firstrun started")
 	c, err := r.credentials()
@@ -84,10 +83,10 @@ func (r *Runner) FirstRun(ctx context.Context) error {
 	if _, err = r.command(ctx, "", "usermod", "-aG", "sudo", c.Username); err != nil {
 		return err
 	}
-	if _, err = r.command(ctx, c.Username+":"+c.UserPassword+"\n", "chpasswd"); err != nil {
+	if err = r.secretCommand(ctx, c.Username+":"+c.UserPassword+"\n", "chpasswd"); err != nil {
 		return err
 	}
-	if _, err = r.command(ctx, "root:"+c.RootPassword+"\n", "chpasswd"); err != nil {
+	if err = r.secretCommand(ctx, "root:"+c.RootPassword+"\n", "chpasswd"); err != nil {
 		return err
 	}
 	if err = r.write("/etc/sudoers.d/"+c.Username, []byte(c.Username+" ALL=(ALL:ALL) NOPASSWD:ALL\n"), 0440); err != nil {
@@ -130,8 +129,24 @@ func (r *Runner) FirstRun(ctx context.Context) error {
 	if err = r.write(FirstRunMarker, []byte("done\n"), 0600); err != nil {
 		return err
 	}
-	_ = r.systemctl(ctx, "disable", "frp-init-firstrun.service")
+	if err = r.disableFirstRunUnit(ctx); err != nil {
+		return err
+	}
 	slog.Info("firstrun completed", "hostname", c.Hostname, "username", c.Username)
+	return nil
+}
+
+// disableFirstRunUnit 让已写入完成标记的重试继续尝试停用自身，直到单元被停用。
+func (r *Runner) disableFirstRunUnit(ctx context.Context) error {
+	if err := r.systemctl(ctx, "disable", "frp-init-firstrun.service"); err != nil {
+		present, statErr := r.present("/etc/systemd/system/frp-init-firstrun.service")
+		if statErr != nil {
+			return statErr
+		}
+		if present {
+			return fmt.Errorf("cannot disable first-run service: %w", err)
+		}
+	}
 	return nil
 }
 

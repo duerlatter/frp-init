@@ -5,11 +5,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +22,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"frp-init/internal/fileops"
 )
 
 // CommandFunc 执行外部命令；第二个参数是标准输入，返回命令输出或执行错误。
@@ -69,6 +75,21 @@ func (r *Runner) command(ctx context.Context, input, name string, args ...string
 	return strings.TrimSpace(string(out)), nil
 }
 
+// secretCommand 不向调用方传播命令输出或原始错误，避免密码出现在日志中。
+func (r *Runner) secretCommand(ctx context.Context, input, name string, args ...string) error {
+	if _, err := r.command(ctx, input, name, args...); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var status interface{ ExitCode() int }
+		if errors.As(err, &status) {
+			return fmt.Errorf("%s failed with exit code %d (output suppressed)", name, status.ExitCode())
+		}
+		return fmt.Errorf("%s failed (output suppressed)", name)
+	}
+	return nil
+}
+
 // systemctl 统一调用 systemd 控制命令，避免各流程重复拼装参数。
 func (r *Runner) systemctl(ctx context.Context, args ...string) error {
 	_, err := r.command(ctx, "", "systemctl", args...)
@@ -109,31 +130,7 @@ func writeAtomicWithRename(path string, data []byte, mode os.FileMode, rename fu
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".frp-init-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	// 在写入任何敏感内容前设置权限，防止临时文件短暂对其他用户可读。
-	if err = f.Chmod(mode); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = rename(f.Name(), path); err != nil {
+	if err := fileops.WriteTempAndRename(path, data, mode, ".frp-init-*", rename); err != nil {
 		return err
 	}
 	return syncDir(filepath.Dir(path))
@@ -143,12 +140,7 @@ func syncDir(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	d, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return fileops.SyncDir(path)
 }
 
 // write 使用 rootfs 路径映射进行原子写入。
@@ -259,7 +251,7 @@ type Credentials struct {
 
 var credentialUserPattern = regexp.MustCompile(`^user_[a-z0-9]{5,10}$`)
 var credentialPasswordPattern = regexp.MustCompile(`^[a-z0-9]{12,20}$`)
-var credentialHostPattern = regexp.MustCompile(`^zcckj-[a-z0-9]{4}$`)
+var credentialHostPattern = regexp.MustCompile(`^zcckj-([a-z0-9]{4}|[a-z0-9][a-z0-9-]{22}[a-z0-9])$`)
 
 func (c Credentials) Validate() error {
 	if !credentialUserPattern.MatchString(c.Username) || !credentialPasswordPattern.MatchString(c.UserPassword) || !credentialPasswordPattern.MatchString(c.RootPassword) || !credentialHostPattern.MatchString(c.Hostname) {
@@ -291,9 +283,23 @@ func randomLength(min, max int) (int, error) {
 	return min + int(x.Int64()), nil
 }
 
+// hostnameFromParts 将设备 MAC、毫秒时间戳及随机数混合为固定长度的主机名。
+func hostnameFromParts(mac net.HardwareAddr, timestamp uint64, nonce [10]byte) string {
+	var parts [24]byte
+	copy(parts[:6], mac)
+	binary.BigEndian.PutUint64(parts[6:14], timestamp)
+	copy(parts[14:], nonce[:])
+	digest := sha256.Sum256(parts[:])
+	return "zcckj-" + strings.ToLower(base64.RawURLEncoding.EncodeToString(digest[:18]))
+}
+
 // newCredentials 生成随机用户、两组密码和带固定前缀的主机名。
-func newCredentials() (Credentials, error) {
+func newCredentials(macAddress string) (Credentials, error) {
 	var c Credentials
+	mac, err := net.ParseMAC(macAddress)
+	if err != nil || len(mac) != 6 || bytes.Equal(mac, []byte{0, 0, 0, 0, 0, 0}) {
+		return c, fmt.Errorf("invalid 6-byte MAC address %q", macAddress)
+	}
 	userLen, err := randomLength(5, 10)
 	if err != nil {
 		return c, err
@@ -313,11 +319,19 @@ func newCredentials() (Credentials, error) {
 			return c, err
 		}
 	}
-	host, err := randomChars(4)
-	if err != nil {
-		return c, err
+	timestamp := uint64(time.Now().UnixMilli())
+	for {
+		var nonce [10]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return c, err
+		}
+		host := hostnameFromParts(mac, timestamp, nonce)
+		// DNS 主机名不允许下划线，标签首尾也不能是连字符。
+		if !strings.Contains(host, "_") && host[6] != '-' && host[len(host)-1] != '-' {
+			c.Hostname = host
+			break
+		}
 	}
-	c.Hostname = "zcckj-" + host
 	return c, nil
 }
 
@@ -357,7 +371,11 @@ func (r *Runner) credentials() (Credentials, error) {
 		return c, err
 	}
 	// 只有文件确实不存在时才生成新凭证；损坏文件必须显式报错。
-	c, err = newCredentials()
+	mac, err := r.macAddress()
+	if err != nil {
+		return c, err
+	}
+	c, err = newCredentials(mac)
 	if err != nil {
 		return c, err
 	}

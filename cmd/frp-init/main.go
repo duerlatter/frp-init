@@ -13,32 +13,56 @@ import (
 	"frp-init/internal/firstboot"
 )
 
-// main 校验子命令与 root 权限，加载配置后交由 Runner 执行具体流程。
+// main 校验子命令与 root 权限；只读 status 不加载配置或进入变更流程。
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: frp-init <firstrun|firstboot|refresh|uninstall> [-config /etc/frp-init/config.json]")
+		fmt.Fprintln(os.Stderr, "usage: frp-init <firstrun|firstboot|refresh|uninstall> [-config /etc/frp-init/config.json] | frp-init status")
 		os.Exit(2)
 	}
 	mode := os.Args[1]
-	flags := flag.NewFlagSet(mode, flag.ExitOnError)
-	configPath := flags.String("config", firstboot.ConfigPath, "device configuration")
-	_ = flags.Parse(os.Args[2:])
+	configPath := firstboot.ConfigPath
+	if mode == "status" {
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: frp-init status")
+			os.Exit(2)
+		}
+	} else {
+		flags := flag.NewFlagSet(mode, flag.ExitOnError)
+		flags.StringVar(&configPath, "config", configPath, "device configuration")
+		_ = flags.Parse(os.Args[2:])
+	}
 	if os.Geteuid() != 0 {
 		slog.Error("frp-init must run as root")
 		os.Exit(1)
 	}
 	runner := firstboot.NewRunner()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if mode == "status" {
+		// 状态采集不依赖配置，也不进入会创建操作锁的变更流程。
+		status, err := runner.Status(ctx)
+		if _, writeErr := fmt.Fprint(os.Stdout, status.String()); writeErr != nil {
+			slog.Error("write status", "error", writeErr)
+			os.Exit(1)
+		}
+		if err != nil {
+			slog.Error("inspect status", "error", err)
+			os.Exit(1)
+		}
+		if !status.Healthy {
+			os.Exit(1)
+		}
+		return
+	}
 	// 卸载必须在配置文件损坏或已丢失时仍可执行，因此不依赖配置加载。
 	if mode != "uninstall" {
-		config, err := firstboot.LoadConfig(*configPath)
+		config, err := firstboot.LoadConfig(configPath)
 		if err != nil {
 			slog.Error("load config", "error", err)
 			os.Exit(1)
 		}
 		runner.Config = config
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if err := runner.Run(ctx, mode); err != nil {
 		slog.Error("frp-init failed", "mode", mode, "error", err)
 		os.Exit(1)

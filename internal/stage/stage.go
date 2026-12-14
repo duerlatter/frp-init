@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"frp-init/internal/fileops"
 	"frp-init/internal/firstboot"
 )
 
@@ -110,7 +111,7 @@ func Stage(o Options) error {
 		if err := os.Remove(filepath.Join(root, "etc/frp-init/ca.pem")); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := syncDir(filepath.Join(root, "etc/frp-init")); err != nil {
+		if err := fileops.SyncDir(filepath.Join(root, "etc/frp-init")); err != nil {
 			return err
 		}
 	}
@@ -129,7 +130,7 @@ func Stage(o Options) error {
 	if err := os.Symlink("../frp-init-firstrun.service", link); err != nil {
 		return err
 	}
-	return syncDir(wants)
+	return fileops.SyncDir(wants)
 }
 
 type stagedFile struct {
@@ -263,43 +264,23 @@ func readARM64(source string) ([]byte, error) {
 
 // write 在目标目录内准备临时文件并重命名，重复注入时保留相同内容。
 func write(path string, data []byte, mode os.FileMode) error {
-	if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, data) {
-		return os.Chmod(path, mode)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	// 预检后再次检查目标类型；同内容路径不能直接对符号链接执行 Chmod。
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("managed file %s is not regular", path)
+		}
+		current, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(current, data) {
+			return os.Chmod(path, mode)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".stage-*")
-	if err != nil {
+	if err := fileops.WriteTempAndRename(path, data, mode, ".stage-*", os.Rename); err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	if err = f.Chmod(mode); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(path))
-}
-
-func syncDir(path string) error {
-	d, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return fileops.SyncDir(filepath.Dir(path))
 }

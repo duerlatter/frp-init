@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"syscall"
 	"time"
 )
 
@@ -83,14 +84,8 @@ func (r *Runner) FirstBoot(ctx context.Context) error {
 		return err
 	}
 	// 显式重启而非仅 start，确保失败重试时也加载刚写入的配置。
-	if err = r.systemctl(ctx, "restart", "frpc.service"); err != nil {
+	if err = r.restartAndCheck(ctx); err != nil {
 		return err
-	}
-	if err = r.sleep(ctx, 2*time.Second); err != nil {
-		return err
-	}
-	if err = r.systemctl(ctx, "is-active", "--quiet", "frpc.service"); err != nil {
-		return fmt.Errorf("frpc is not active: %w", err)
 	}
 	if err = r.systemctl(ctx, "enable", "--now", "refresh_frpc_config.timer"); err != nil {
 		return err
@@ -304,8 +299,10 @@ func (r *Runner) Uninstall(ctx context.Context) error {
 		return errors.Join(failures...)
 	}
 	for _, name := range []string{"/etc/frp", "/etc/frp-init", "/var/lib/frp-init"} {
-		// Keep non-empty directories: they may contain operator-owned files.
-		_ = os.Remove(r.path(name))
+		// 保留含管理员文件的目录；其他删除错误必须保留自身程序以便重试。
+		if err := r.remove(name); err != nil && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("remove empty managed directory %s: %w", name, err)
+		}
 	}
 	if err := r.systemctl(ctx, "daemon-reload"); err != nil {
 		return err

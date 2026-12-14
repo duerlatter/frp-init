@@ -115,6 +115,10 @@ func validFRPCConfig(data []byte) error {
 // fetch 以旧版接口协议 POST 配置；仅首次请求携带由三段凭证构成的 Basic 头。
 // 每次响应都受大小限制并经过 TOML 校验，失败时按调用方指定的次数和间隔重试。
 func (r *Runner) fetch(ctx context.Context, endpoint, mac, hostname, version, authorization string, attempts int, delay time.Duration) ([]byte, error) {
+	// 即使调用方绕过 LoadConfig，也不能将首次凭证发送到非 HTTPS 地址。
+	if err := r.Config.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config server: %w", err)
+	}
 	client, err := r.client()
 	if err != nil {
 		return nil, err

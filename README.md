@@ -388,7 +388,7 @@ fi
 
 ### 3.3 选择 USB 整盘并烧录
 
-将目标 U 盘或 microSD 读卡器插入宿主机。脚本会列出带 `/dev/disk/by-id/usb-*` 稳定链接的 **USB 整盘**、容量、型号及序列号；按编号选择，不需要手写或修改 `/dev/sdc`。**分区、`/dev/loopN`、宿主系统盘和无 by-id 链接的设备不可作为目标。**如设备分区已挂载，脚本会停止并列出挂载点；人工核对后手动卸载，脚本不会自动卸载。写入前再次显示目标信息，并要求输入目标整盘的完整解析路径确认。
+将目标 U 盘或 microSD 读卡器插入宿主机。脚本会列出带 `/dev/disk/by-id/usb-*` 稳定链接的 **USB 整盘**、容量、型号及序列号；按编号选择，不需要手写或修改 `/dev/sdc`。**分区、`/dev/loopN`、宿主系统盘和无 by-id 链接的设备不可作为目标。**如设备分区已挂载，脚本会拒绝该目标并列出挂载点；人工核对后手动卸载，脚本不会自动卸载。写入前再次显示目标信息，并要求输入目标整盘的完整解析路径确认。
 
 ```bash
 if bash script/host/burn-image.sh; then
@@ -399,6 +399,12 @@ fi
 ```
 
 交互流程：选择 `1`（默认 `dd`）或 `2`（已安装的 Imager）→ 从列表输入 USB 整盘编号 → 核对目标型号、序列号、容量和挂载情况 → 输入完整的目标路径确认。确认前不会写盘。`dd` 会将压缩包解压写入整盘，刷新缓存后只读回**与未压缩镜像完全相同的字节数**，比较 SHA256；Imager 使用 `--cli --sha256` 和其默认的写后校验，不使用 `--disable-verify`、`--enable-writing-system-drives` 或 `--first-run-script`。Imager CLI 本身不进行覆盖确认，必须依赖本脚本的确认步骤。[GNU dd 手册](https://man7.org/linux/man-pages/man1/dd.1.html)
+
+- **烧录方式：**回车选 `dd`；输错选项或 Imager 不可用时，留在方式菜单重新选择。
+- **目标盘：**编号输错时原地重输；没有设备时，插入设备后按回车重扫。目标被拒绝时，处理后输入 `r` 刷新，或选择其他目标。无需重新运行脚本。
+- **最终确认：**路径输错时原地重输；输入 `r` 刷新并返回目标盘列表。设备发生变化时，先前的确认作废，必须重新选择并确认。
+
+按 `Ctrl+C` 可取消交互。无法确认系统盘或挂载状态、镜像校验失败，或写入及写后校验失败时，脚本会停止，不会自动重烧。
 
 只做镜像与压缩包预检、**不选择或写入 USB**：
 
@@ -414,9 +420,9 @@ bash script/host/burn-image.sh --check
 | `rootfs 仍挂载`、`残留 loop`、`清理失败` | 使用 `findmnt -T build/mnt`、`sudo losetup -l -O NAME,BACK-FILE` 核对；只对本镜像映射先卸载、后释放 loop。不要解除其他镜像或系统 loop。 |
 | `验证专用镜像标记`、`占位地址` | 按第 2 节用真实且已验证兼容的 HTTPS 地址**完整挂载并重新注入**；已有托管内容不同时加 `-replace`。验收镜像配置后，人工归档验证标记，再重新打包。不要只删除标记。 |
 | `已有压缩产物不一致` | 核对镜像是否刚更新；确认需要重建时输入 `REBUILD`，旧文件会归档，不会静默覆盖。 |
-| `没有发现 USB 整盘` | 用 `lsblk -p -o PATH,TYPE,TRAN,SIZE,MODEL,SERIAL,MOUNTPOINTS` 和 `ls -l /dev/disk/by-id/usb-*` 核对读卡器、连接线和稳定链接；不改用猜测的 `/dev/sdX`。 |
-| `分区仍有挂载点` | 根据脚本列出的实际挂载点，人工核对后执行 `sudo umount <挂载点>`，再从头运行。 |
-| `容量不足`、`写保护`、`目标变化` | 更换或重新插入介质，从头选择并重新确认；不要复用之前的设备路径。 |
+| `没有发现 USB 整盘` | 用 `lsblk -p -o PATH,TYPE,TRAN,SIZE,MODEL,SERIAL,MOUNTPOINTS` 和 `ls -l /dev/disk/by-id/usb-*` 核对读卡器、连接线和稳定链接；重新连接后按回车重扫。 |
+| `分区仍有挂载点` | 根据脚本列出的实际挂载点，人工核对后在另一个终端执行 `sudo umount <挂载点>`，回到脚本输入 `r` 刷新后重选。 |
+| `容量不足`、`写保护`、`目标变化` | 更换或重新插入介质，输入 `r` 刷新后重新选择并确认；不要复用之前的设备路径。 |
 | `写入失败`、`读回摘要不匹配` | 不使用该介质；检查 `dmesg`、读卡器及 USB 连接，必要时更换介质并重新完整烧录。 |
 
 验证标记仅在**重新注入、核对镜像内真实地址和构建产物、确认服务接口兼容**后才可归档。归档命令不会覆盖旧备份；归档后重新执行 3.1 打包：
@@ -437,14 +443,16 @@ fi
 任何脚本失败都只退出其 Bash 子进程，不会主动关闭 SSH；若登录 Shell 自己启用了 `set -e`，请使用上面的 `if bash ...; then ...; else ...; fi` 包装方式，不要 `source` 脚本。压缩包及宿主机读回校验不能替代真实树莓派启动、网络和 HTTPS 配置服务联调验收。
 ## 4. 设备首次启动的完整状态流程
 
-设备端程序路径为 `/usr/local/bin/frp-init`，四个子命令均须由 root 运行，并使用 `/run/frp-init/lock` 串行执行，避免人工命令与定时任务同时修改配置。锁文件留到重启，进程退出时释放文件锁。
+设备端程序路径为 `/usr/local/bin/frp-init`。`firstrun`、`firstboot`、`refresh`、`uninstall` 四个变更子命令均须由 root 运行，并使用 `/run/frp-init/lock` 串行执行，避免人工命令与定时任务同时修改配置。锁文件留到重启，进程退出时释放文件锁。只读的 `status` 同样要求 root，但不获取操作锁。
 
 | 阶段与触发器 | Go 实际操作 | 成功状态 / 失败重试 |
 | --- | --- | --- |
-| `frp-init-firstrun.service` → `frp-init firstrun` | 生成一次随机 `zcckj-xxxx` 主机名、`user_...` sudo 用户及两组密码；设置主机名、`Asia/Shanghai`、SSH 密码登录和禁止 root SSH 登录、keepalive、`ll` 别名；必要时安装 SSH/sudo；写入并启用 `firstboot.timer`。 | 写 `/var/lib/frp-init/firstrun.done`，禁用自身服务。失败时 systemd 间隔约 1 分钟重试，复用已保存的凭证；重入时可修复缺失的首启 timer。单次服务超时 30 分钟。 |
+| `frp-init-firstrun.service` → `frp-init firstrun` | 生成一次 `zcckj-` 加 24 位标识的主机名、`user_...` sudo 用户及两组密码；设置主机名、`Asia/Shanghai`、SSH 密码登录和禁止 root SSH 登录、keepalive、`ll` 别名；必要时安装 SSH/sudo；写入并启用 `firstboot.timer`。 | 写 `/var/lib/frp-init/firstrun.done`，禁用自身服务。失败时 systemd 间隔约 1 分钟重试，复用已保存的凭证；重入时可修复缺失的首启 timer。单次服务超时 30 分钟。 |
 | `firstboot.timer` → `firstboot.service` → `frp-init firstboot` | 定时器启用 **30 秒后**首次触发，之后按上次服务**结束**时间约每 1 分钟重试；向 `/api/config/init` 拉取 TOML，写 `/etc/frp/frpc.toml`（`0600`），安装并检查 `frpc.service`，再启用刷新定时器。 | FRPC 活跃且刷新定时器启用后写 `/etc/frp/.firstboot_done`，清理临时凭证与首启单元。单次 HTTP 最多 3 次、间隔 3 秒；缺少原凭证时直接报错，不生成新身份。单次服务超时 10 分钟。 |
 | `refresh_frpc_config.timer` → `.service` → `frp-init refresh` | 开机后和每日触发，最多随机延迟 1 小时；向 `/api/config/update` 拉取 TOML。内容不变则不重启；变更前写 `.bak` 与 `.refresh_pending`，再原子替换、重启并检查 FRPC。 | 失败时回滚旧配置；未完成的事务在下次请求前先恢复并检查服务。单次 HTTP 最多 5 次、间隔 10 秒；服务失败后每 15 分钟重试，成功后仍按开机/每日计划运行。单次服务超时 10 分钟。 |
 | 管理员执行 `frp-init uninstall` | 停用相关 systemd 单元，删除本工具安装的程序、FRPC 配置、连接参数、临时凭证、完成标记和部分别名文件。 | 重复卸载允许文件已不存在；若无法确认仍存在的单元已停止，则报错并保留程序文件，待修复后重试。 |
+
+新主机名将 6 字节 MAC、Unix 毫秒时间戳和 10 字节密码学随机数混合，经 SHA-256 后取前 18 字节，使用无填充 URL-safe Base64 编码并转为小写；不符合 DNS 主机名字符规则时重新取随机数。此规则使碰撞概率极低，但离线生成不能保证绝对零碰撞。没有可用 MAC 时首次生成凭证会失败并等待重试；已保存的旧版 `zcckj-xxxx` 主机名保持不变。
 
 `/var/lib/frp-init/credentials.json`（`0600`）只在首启成功前保存临时明文凭证。失败重试会复用它；首次配置成功后即删除，程序**没有找回随机密码的命令**。不要在首启失败时手动删除此文件，也不要将内容写入日志或工单。已设置到系统的账号和密码不会因删除此文件而撤销。
 
@@ -455,6 +463,7 @@ HTTP 连接失败、408/429/5xx 以及无效 TOML 会在单次服务执行内按
 用预先准备的管理账号登录设备，运行：
 
 ```bash
+sudo /usr/local/bin/frp-init status
 sudo test -f /var/lib/frp-init/firstrun.done && echo '本地初始化完成'
 sudo test -f /etc/frp/.firstboot_done && echo 'FRPC 首启完成'
 sudo test -s /etc/frp/frpc.toml && echo 'FRPC 配置已写入'
@@ -472,6 +481,8 @@ sudo journalctl -u frp-init-firstrun.service -u firstboot.service \
 
 全部完成后应看到两个完成标记、非空 FRPC 配置、`frpc.service` 为 `active`，FRPC 和刷新定时器为 `enabled`，且临时凭证已不存在。`frp-init-firstrun.service` 成功后会被禁用；`firstboot.service` 和 `.timer` 成功后会被删除，此时查询它们显示未加载是正常现象。首次启动期间可以用 `sudo systemctl list-timers --all firstboot.timer` 观察首启重试。
 
+`frp-init status` 不依赖服务器配置，也不等待正在执行的首启或刷新任务；它只读取本地标记和 systemd 状态，不输出凭证。`overall: healthy` 时退出码为 `0`；未完成、服务或刷新定时器异常、存在待恢复事务或读取失败时为 `1`。执行中的过渡状态可能暂时显示为 `unhealthy`，需结合 journal 排查。
+
 ## 6. 配置服务协议
 
 客户端使用 HTTPS `POST`，通过 `mac`、`hostname`、`version` **查询参数**传递设备标识。响应正文必须是可解析的 FRPC TOML，不超过 **1 MiB**，并至少包含一个 `[[proxies]]`；JSON 确认响应不兼容。
@@ -488,6 +499,7 @@ sudo journalctl -u frp-init-firstrun.service -u firstboot.service \
 首启完成后查看状态或立即刷新一次：
 
 ```bash
+sudo /usr/local/bin/frp-init status
 sudo systemctl status frpc.service refresh_frpc_config.timer --no-pager
 sudo journalctl -u frpc.service -u refresh_frpc_config.service -n 100 --no-pager
 sudo systemctl start refresh_frpc_config.service

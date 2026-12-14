@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -32,11 +33,17 @@ type Config struct {
 	CACertFile string `json:"caCertFile,omitempty"`
 }
 
-// Validate 拒绝带路径、查询参数或用户信息的服务器地址，避免请求偏离预期接口。
+// Validate 只接受有效 HTTPS origin；空查询/片段分隔符也必须拒绝，避免拼接接口路径时落入错误位置。
 func (c Config) Validate() error {
 	u, err := url.Parse(c.ServerBaseURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return errors.New("serverBaseURL must be an HTTPS origin without path, query or credentials")
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || u.User != nil || strings.ContainsAny(c.ServerBaseURL, "?#") || (u.Path != "" && u.Path != "/") {
+		return errors.New("serverBaseURL must be an HTTPS origin with a hostname, without path, query or credentials")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return errors.New("serverBaseURL has an invalid port")
+		}
 	}
 	return nil
 }

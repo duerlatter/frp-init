@@ -1,0 +1,24 @@
+# Generated build and image artifacts
+/build/
+
+# Binaries produced by go build in the repository root
+/frp-init
+/frp-init.exe
+/stage-image
+/stage-image.exe
+
+# Go test, coverage, and profiling outputs
+*.test
+*.test.exe
+coverage*.out
+*.coverprofile
+*.prof
+*.pprof
+
+# Local editor and operating-system files
+/.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
