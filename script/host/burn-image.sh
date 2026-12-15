@@ -420,13 +420,13 @@ while true; do
     scan_usb_disks
     continue
   fi
-  read -r -p "输入 USB 整盘编号（1-$count，r 刷新）：" CHOICE </dev/tty || die '已取消目标盘选择。' '未写入设备。'
+  read -r -p "输入 USB 整盘编号（$count，r 刷新）：" CHOICE </dev/tty || die '已取消目标盘选择。' '未写入设备。'
   if [[ "$CHOICE" == r ]]; then
     scan_usb_disks
     continue
   fi
   if ! [[ "$CHOICE" =~ ^[1-9][0-9]*$ && ${#CHOICE} -le ${#count} ]] || (( CHOICE > count )); then
-    printf '目标盘编号无效：请输入 1-%s，或输入 r 刷新。\n' "$count" >&2
+    printf '目标盘编号无效：请输入 %s，或输入 r 刷新。\n' "$count" >&2
     continue
   fi
   TARGET_ID="${USB_IDS[CHOICE-1]}"
