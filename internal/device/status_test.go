@@ -9,6 +9,7 @@ import (
 )
 
 const healthyUnitProperties = "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n"
+const disabledWatchdogProperties = "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"
 
 func TestStatusReportStringExactFormat(t *testing.T) {
 	report := StatusReport{
@@ -24,7 +25,8 @@ func TestStatusReportStringExactFormat(t *testing.T) {
 		"firstboot: pending\n" +
 		"refresh_pending: none\n" +
 		"frpc.service: load=loaded active=active unit_file=enabled\n" +
-		"refresh_frpc_config.timer: load=loaded active=inactive unit_file=disabled\n"
+		"refresh_frpc_config.timer: load=loaded active=inactive unit_file=disabled\n" +
+		"frpc-watchdog.service: not installed\n"
 	for _, tc := range []struct {
 		healthy bool
 		overall string
@@ -34,6 +36,36 @@ func TestStatusReportStringExactFormat(t *testing.T) {
 			t.Errorf("status format mismatch:\n got %q\nwant %q", got, want)
 		}
 	}
+}
+
+func TestStatusWatchdogStates(t *testing.T) {
+	r := statusRunner(t)
+	mustWrite(t, r, watchdogUnitPath, "managed")
+	ctx := context.Background()
+	watchdogState := disabledWatchdogProperties
+	r.Command = func(_ context.Context, _ string, _ string, args ...string) (string, error) {
+		if args[len(args)-1] == watchdogUnit {
+			return watchdogState, nil
+		}
+		return healthyUnitProperties, nil
+	}
+	check := func(want string, healthy bool) {
+		t.Helper()
+		result, err := r.Status(ctx)
+		if err != nil || result.Watchdog != want || result.Healthy != healthy {
+			t.Fatalf("status = %+v, %v; want watchdog %q and healthy = %v", result, err, want, healthy)
+		}
+		if strings.Contains(result.String(), "test-credential") {
+			t.Fatal("status leaked a probe credential")
+		}
+	}
+	check("disabled", true)
+	mustWrite(t, r, FRPCConfigPath, sampleProbe)
+	check("abnormal", false)
+	watchdogState = healthyUnitProperties
+	check("running", true)
+	watchdogState = "LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\n"
+	check("abnormal", false)
 }
 
 func statusRunner(t *testing.T) *Runner {

@@ -218,6 +218,9 @@ func (r *Runner) exists(path string) bool {
 
 // Run 按子命令分派首启、刷新和卸载流程。
 func (r *Runner) Run(ctx context.Context, mode string) (err error) {
+	if mode == "watchdog" {
+		return r.watchFRPC(ctx)
+	}
 	// systemd 定时任务和人工命令可能同时运行；所有状态变更必须串行。
 	release, err := r.acquireLock(ctx)
 	if err != nil {

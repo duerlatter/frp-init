@@ -141,6 +141,29 @@ cat build/build-artifacts.sha256
 
 `file` 的前两个结果应为 **Linux AArch64/arm64 ELF**，`build/stage-image` 应为当前 Ubuntu 宿主机架构的 Linux ELF。`sha256sum -c` 的两个结果都应为 `OK`。`build/build-artifacts.sha256` 只记录 Go 产物；FRPC 不是本节编译的第三个程序。Go 测试会检查 `FRP_TEST_FRPC` 指定的二进制，注入工具会在镜像内将它设为可执行。非 arm64 宿主机不能直接运行设备端 `frp-init`，`stage-image` 本身也不会进入镜像。宿主机测试通过不等于真实树莓派验收。
 
+### 发布门槛：验证待注入的 FRPC 版本
+
+新镜像必须使用 **FRPC v0.72.0 或以上正式版**的 Linux arm64 二进制（[官方版本与配置说明](https://gofrp.org/en/docs/reference/client-configures/)）。在打包或发布前，先到 **Linux arm64** 环境验证实际要注入的、来源已确认的同一份可执行文件并记录 SHA256：
+
+```bash
+bash <<'FRPC_RELEASE_CHECK'
+set -euo pipefail
+FRPC_FILE='/opt/downloads/frp-linux-arm64/frpc'  # 改为实际待注入文件的绝对路径
+[[ "$(uname -m)" == aarch64 ]] || { echo '请在 Linux arm64 验证 FRPC 版本' >&2; exit 1; }
+[[ -f "$FRPC_FILE" && -x "$FRPC_FILE" ]] || { echo 'FRPC 文件不存在或不可执行' >&2; exit 1; }
+version="$("$FRPC_FILE" -v)"
+version="${version#frpc version }"
+version="${version#v}"
+stable='^((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+[[ "$version" =~ $stable ]] || { echo '无法识别 FRPC 正式版本，或文件是预发布版' >&2; exit 1; }
+dpkg --compare-versions "${BASH_REMATCH[1]}" ge 0.72.0 || { echo 'FRPC 版本低于 v0.72.0' >&2; exit 1; }
+printf 'FRPC 版本已核验：%s\n' "$version"
+sha256sum -- "$FRPC_FILE"
+FRPC_RELEASE_CHECK
+```
+
+仅发布上述检查成功的产物。在打包宿主机对实际选中的 FRPC 再执行 `sha256sum` 并与记录比对；摘要不符或没有验证记录时不发布。amd64 宿主机无需安装 QEMU；现有 ELF 检查只能确认架构，不能替代版本核验。树莓派首启会在请求配置前重新检查版本，失败时保留原首启凭证。
+
 ## 2. 复制镜像、确认分区并注入
 
 **常规打包可跳过本节的手工命令。** 完成第 0 节并准备好 FRPC 后，运行[第 3.1 节向导](#31-分阶段打包向导与只读预检)即可构建、导入和注入。下方命令用于人工检查分区、排故，或需手工使用 `-replace` 时操作。
@@ -475,7 +498,8 @@ fi
 | 阶段与触发器 | Go 实际操作 | 成功状态 / 失败重试 |
 | --- | --- | --- |
 | `frp-init-firstrun.service` → `frp-init firstrun` | 生成一次 `zcckj-` 加 24 位标识的主机名、`user_...` sudo 用户及两组密码；设置主机名、`Asia/Shanghai`、SSH 密码登录和禁止 root SSH 登录、keepalive、`ll` 别名；必要时安装 SSH/sudo；写入并启用 `firstboot.timer`。 | 写 `/var/lib/frp-init/firstrun.done`，禁用自身服务。失败时 systemd 间隔约 1 分钟重试，复用已保存的凭证；重入时可修复缺失的首启 timer。单次服务超时 30 分钟。 |
-| `firstboot.timer` → `firstboot.service` → `frp-init firstboot` | 定时器启用 **30 秒后**首次触发，之后按上次服务**结束**时间约每 1 分钟重试；向 `/api/config/init` 拉取 TOML，写 `/etc/frp/frpc.toml`（`0600`），安装并检查 `frpc.service`，再启用刷新定时器。 | FRPC 活跃且刷新定时器启用后写 `/etc/frp/.firstboot_done`，清理临时凭证与首启单元。单次 HTTP 最多 3 次、间隔 3 秒；缺少原凭证时直接报错，不生成新身份。单次服务超时 10 分钟。 |
+| `firstboot.timer` → `firstboot.service` → `frp-init firstboot` | 定时器启用 **30 秒后**首次触发，之后按上次服务**结束**时间约每 1 分钟重试；先检查 FRPC 版本，再向 `/api/config/init` 拉取 TOML，写 `/etc/frp/frpc.toml`（`0600`），安装并检查 FRPC、刷新定时器和守护单元。 | FRPC 活跃、刷新定时器已启用、守护状态与配置一致后写 `/etc/frp/.firstboot_done`，然后清理临时凭证和首启单元。单次 HTTP 最多 3 次、间隔 3 秒；版本不符或凭证缺失直接报错，不生成新身份。单次服务超时 10 分钟。 |
+| `frpc-watchdog.service` → `frp-init watchdog` | 有合规 `metricsServer` 时启用并启动，每 15 秒检查本机 `/metrics`；缺失、关闭或不合规时，守护不运行、不开机启动。配置刷新提交后自动启停。 | 不依赖外网或业务代理；恢复尝试至少间隔 5 分钟。在配置替换或回滚未确认时不干预。 |
 | `refresh_frpc_config.timer` → `.service` → `frp-init refresh` | 开机后和每日触发，最多随机延迟 1 小时；向 `/api/config/update` 拉取 TOML。内容不变则不重启；变更前写 `.bak` 与 `.refresh_pending`，再原子替换、重启并检查 FRPC。 | 失败时回滚旧配置；未完成的事务在下次请求前先恢复并检查服务。单次 HTTP 最多 5 次、间隔 10 秒；服务失败后每 15 分钟重试，成功后仍按开机/每日计划运行。单次服务超时 10 分钟。 |
 | 管理员执行 `frp-init uninstall` | 停用相关 systemd 单元，删除本工具安装的程序、FRPC 配置、连接参数、临时凭证、完成标记与别名文件，并移除系统 Shell 启动文件中本工具的加载段。 | 重复卸载允许文件已不存在；若无法确认仍存在的单元已停止，或无法安全移除加载段，则报错并保留程序文件，待修复后重试。 |
 
@@ -499,18 +523,321 @@ sudo test -s /etc/frp/frpc.toml && echo 'FRPC 配置已写入'
 sudo test ! -e /var/lib/frp-init/credentials.json && echo '临时凭证已清理'
 sudo systemctl is-active frpc.service
 sudo systemctl is-enabled frpc.service refresh_frpc_config.timer
+sudo systemctl show frpc-watchdog.service -p ActiveState -p UnitFileState
 sudo systemctl list-timers --all refresh_frpc_config.timer
 sudo test ! -e /etc/frp/.refresh_pending && echo '无待恢复刷新事务'
 sudo systemd-analyze verify /etc/systemd/system/frpc.service \
+  /etc/systemd/system/frpc-watchdog.service \
   /etc/systemd/system/refresh_frpc_config.service \
   /etc/systemd/system/refresh_frpc_config.timer
 sudo journalctl -u frp-init-firstrun.service -u firstboot.service \
-  -u frpc.service -u refresh_frpc_config.service -b --no-pager
+  -u frpc.service -u frpc-watchdog.service -u refresh_frpc_config.service -b --no-pager
 ```
 
-全部完成后应看到两个完成标记、非空 FRPC 配置、`frpc.service` 为 `active`，FRPC 和刷新定时器为 `enabled`，且临时凭证已不存在。`frp-init-firstrun.service` 成功后会被禁用；`firstboot.service` 和 `.timer` 成功后会被删除，此时查询它们显示未加载是正常现象。首次启动期间可以用 `sudo systemctl list-timers --all firstboot.timer` 观察首启重试。
+全部完成后应看到两个完成标记、非空 FRPC 配置、`frpc.service` 为 `active`，FRPC 和刷新定时器为 `enabled`，且临时凭证已不存在。守护在有合规指标配置时应为 `active/enabled`，未启用指标时应为 `inactive/disabled`。`frp-init-firstrun.service` 成功后会被禁用；`firstboot.service` 和 `.timer` 成功后会被删除，此时查询它们显示未加载是正常现象。首次启动期间可以用 `sudo systemctl list-timers --all firstboot.timer` 观察首启重试。
 
-`frp-init status` 不依赖服务器配置，也不等待正在执行的首启或刷新任务；它只读取本地标记和 systemd 状态，不输出凭证。`overall: healthy` 时退出码为 `0`；未完成、服务或刷新定时器异常、存在待恢复事务或读取失败时为 `1`。执行中的过渡状态可能暂时显示为 `unhealthy`，需结合 journal 排查。
+`frp-init status` 不访问网络，也不等待首启或刷新任务；它读取本地标记、探针配置和 systemd 状态，不输出凭证。守护显示 `not installed`（旧设备未安装）、`disabled`（未运行且未启用）、`running`（守护运行且配置合规）或 `abnormal`（实际状态与预期不符或检查失败）。未启用守护不阻碍 FRPC。首启未完成、服务异常、存在待恢复事务或读取失败时，`overall: unhealthy` 并返回 `1`，否则返回 `0`。最近一次探测与恢复结果以 journal 为准。
+
+### 5.1 FRPC 守护实机验收
+
+使用**新烧录的专用测试树莓派和本地键盘、屏幕**。不要通过 SSH 或 FRP 隧道执行断网、假死测试。仅修改现有测试配置服务对**本台设备**下发的 TOML，先保存 `/api/config/init` 和 `/api/config/update` 的原配置。测试使用可直连的 IPv4/TCP FRPS 和本机无认证的 `127.0.0.1:7501`，不要直接编辑树莓派的 `/etc/frp/frpc.toml`，不要改动其他设备的配置。
+
+#### 1. 首启时关闭指标
+
+**第一次启动前**，让服务端的首启和刷新响应都省略 `metricsServer`，保留其他有效配置。树莓派启动并完成首启后，在**同一个本地 Bash 会话**里逐段执行。先确认 `command -v curl` 有输出；未安装时，在断网测试前运行 `sudo apt-get update && sudo apt-get install -y curl`。
+
+先定义后续命令共用的检查函数。此块只定义函数，不启动或停止服务；没有输出是正常的。
+
+```bash
+METRICS_URL=http://127.0.0.1:7501/metrics
+REFRESH_TIMER=refresh_frpc_config.timer
+REFRESH_SERVICE=refresh_frpc_config.service
+
+fail() { printf '未通过：%s\n' "$*" >&2; exit 1; }
+
+unit_identity() {
+  local props pid invocation
+  props=$(systemctl show "$1" -p MainPID -p InvocationID) || return 1
+  pid=$(sed -n 's/^MainPID=//p' <<< "$props")
+  invocation=$(sed -n 's/^InvocationID=//p' <<< "$props")
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$invocation" =~ ^[0-9a-f]{32}$ &&
+     "$invocation" != 00000000000000000000000000000000 ]] || return 1
+  printf '%s %s\n' "$pid" "$invocation"
+}
+
+expect_watchdog() {
+  local props
+  props=$(systemctl show frpc-watchdog.service -p LoadState -p ActiveState -p UnitFileState) || return 1
+  printf '%s\n' "$props"
+  grep -Fxq 'LoadState=loaded' <<< "$props" &&
+    grep -Fxq "ActiveState=$1" <<< "$props" &&
+    grep -Fxq "UnitFileState=$2" <<< "$props"
+}
+
+metrics_ok() {
+  local body
+  body=$(curl --noproxy '*' -fsS --connect-timeout 2 --max-time 3 \
+    -w '\nHTTP %{http_code}' "$METRICS_URL") || return 1
+  [[ "${body##*$'\n'}" == 'HTTP 200' ]] &&
+    grep -Eq '^go_goroutines[[:blank:]]+[0-9]' <<< "$body"
+}
+
+metrics_transport_is() {
+  local code rc=0
+  code=$(curl --noproxy '*' -s --connect-timeout 2 --max-time 3 \
+    -o /dev/null -w '%{http_code}' "$METRICS_URL") || rc=$?
+  printf '/metrics: curl exit=%s HTTP=%s\n' "$rc" "$code"
+  [[ "$rc" == "$1" && "$code" == 000 ]]
+}
+
+journal_cursor() {
+  sudo -n journalctl -b -n 1 -o cat --show-cursor --no-pager |
+    sed -n 's/^-- cursor: //p'
+}
+
+watchdog_since() {
+  sudo -n journalctl -b -u frpc-watchdog.service -o cat --no-pager --after-cursor="$1"
+}
+
+wait_for_recovery_cooldown() {
+  local marker=/run/frp-init/watchdog-last-recovery before after
+  before=$(sudo -n sh -c 'if [ -e "$1" ]; then cat -- "$1"; fi' sh "$marker") || return 1
+  [[ -n "$before" ]] || return 0
+  echo '本次启动有过恢复记录，保守等待 305 秒，不删除冷却记录。'
+  sleep 305
+  after=$(sudo -n sh -c 'if [ -e "$1" ]; then cat -- "$1"; fi' sh "$marker") || return 1
+  [[ "$before" == "$after" ]]
+}
+```
+
+记录刷新定时器的原状态并暂停它，后续仅手动触发刷新。故障测试命令在子 Shell 中执行；出现 `未通过` 时不要进入下一步。
+
+```bash
+# 重试时不要用已经暂停后的状态覆盖最初记录。
+if [[ -z "${TIMER_BEFORE:-}" ]]; then
+  TIMER_BEFORE=$(systemctl show "$REFRESH_TIMER" -p ActiveState --value) || TIMER_BEFORE=
+fi
+(
+  set -euo pipefail
+  command -v curl >/dev/null || fail '请先安装 curl'
+  sudo -v
+  sudo -n test -f /etc/frp/.firstboot_done || fail '首启未完成；查看 firstboot.service 日志'
+  [[ "$TIMER_BEFORE" == active || "$TIMER_BEFORE" == inactive ]] ||
+    fail '无法确认刷新定时器的原状态'
+  printf '刷新定时器原运行状态：%s（请记录，用于收尾）\n' "$TIMER_BEFORE"
+  sudo -n systemctl stop "$REFRESH_TIMER"
+  [[ "$(systemctl show "$REFRESH_TIMER" -p ActiveState --value)" == inactive ]] ||
+    fail '刷新定时器没有停止'
+  [[ "$(systemctl show "$REFRESH_SERVICE" -p ActiveState --value)" == inactive ]] &&
+    sudo -n test ! -e /etc/frp/.refresh_pending ||
+    fail '有刷新未完成；先查看刷新日志，不要中断事务或删除恢复文件'
+  systemctl is-active --quiet frpc.service || fail 'FRPC 未运行'
+  expect_watchdog inactive disabled || fail '检查首启是否安装了守护，且服务端尚未开启指标'
+  metrics_transport_is 7 || fail '预期连接被拒绝；检查是否有其他服务占用 7501 端口'
+  echo '通过：首启没有启用守护，FRPC 正常运行'
+)
+```
+
+预期：守护为 `LoadState=loaded`、`ActiveState=inactive`、`UnitFileState=disabled`；探针为 `curl exit=7 HTTP=000`。若单元是 `not-found`，这是未安装守护，不能算通过；核对镜像版本及首启日志。
+
+#### 2. 刷新开启指标，守护自动启动
+
+在服务端给该设备的 **`/api/config/update`** 响应加入以下 TOML 表，其他配置保持不变。发布该设备的新配置后再执行命令，不要手动启动守护。
+
+```toml
+[metricsServer]
+addr = "127.0.0.1"
+port = 7501
+pprofEnable = false
+```
+
+```bash
+(
+  set -euo pipefail
+  sudo -v
+  cursor=$(journal_cursor) && [[ -n "$cursor" ]] || fail '无法记录 journal 游标'
+  sudo -n systemctl start "$REFRESH_SERVICE" || fail '刷新失败；查看 refresh_frpc_config.service 日志'
+  sudo -n test ! -e /etc/frp/.refresh_pending || fail '刷新尚未提交'
+  expect_watchdog active enabled || fail '守护没有随配置刷新自动启动'
+  status_rc=0
+  status=$(sudo -n /usr/local/bin/frp-init status) || status_rc=$?
+  printf '%s\n' "$status"
+  [[ "$status_rc" == 0 || "$status_rc" == 1 ]] &&
+    grep -Fxq 'frpc-watchdog.service: running' <<< "$status" ||
+    fail '守护状态不是 running'
+  # 守护对新进程有至少 60 秒宽限；等待本轮首次成功探测。
+  for ((i=0; i<20; i++)); do
+    logs=$(watchdog_since "$cursor") || fail '无法读取本轮守护日志'
+    if grep -Fq 'FRPC watchdog probe is responding' <<< "$logs" && metrics_ok; then
+      echo '通过：刷新自动启用了守护，/metrics 返回 HTTP 200 和 go_goroutines'
+      exit 0
+    fi
+    sleep 5
+  done
+  fail '没有观察到正常探测；核对服务端 TOML、监听地址、端口和认证设置'
+)
+```
+
+预期：守护为 `active/enabled`，状态行显示 `running`，本轮 journal 出现 `FRPC watchdog probe is responding`。测试中刷新定时器被有意暂停，`frp-init status` 可因定时器不活跃而返回 `overall: unhealthy`（退出码 1）；不要为使整体状态变绿而恢复定时器。如果本轮探针没有成功，先看 `frpc-watchdog.service` 和 `frpc.service` 的 journal，修正配置后重试。
+
+#### 3. 断网不误重启
+
+确认已通过上一步。此例使用 FRPC 实际连接的**测试 FRPS 的 IPv4 地址及 TCP 端口**作为断网对照。测试开始后物理拔掉树莓派的网线，并断开 Wi-Fi、移动热点等备用出口；保持本机回环接口不变。断网期间不触发配置刷新。
+
+```bash
+(
+  set -euo pipefail
+  sudo -v
+  read -r -p '请输入实际测试 FRPS 的 IPv4 地址：' frps_ip </dev/tty || fail '未输入 FRPS 地址'
+  read -r -p '请输入实际测试 FRPS 的 TCP 端口：' frps_port </dev/tty || fail '未输入 FRPS 端口'
+  [[ "$frps_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && "$frps_ip" != 127.* &&
+     "$frps_port" =~ ^[1-9][0-9]{0,4}$ && "$frps_port" -le 65535 ]] ||
+    fail '请使用非回环的 FRPS IPv4 地址及有效端口'
+  frps_reachable() {
+    timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$frps_ip" "$frps_port" 2>/dev/null
+  }
+  wait_for_recovery_cooldown || fail '等待中又发生恢复，请先排查并重新建立基线'
+  sudo -v
+  expect_watchdog active enabled && metrics_ok && frps_reachable ||
+    fail '基线未通过；先确认 FRPS 在线且本机指标正常'
+  original=$(unit_identity frpc.service) || fail '无法记录 FRPC 的 MainPID 和 InvocationID'
+  watcher=$(unit_identity frpc-watchdog.service) || fail '无法记录守护进程身份'
+  cursor=$(journal_cursor) && [[ -n "$cursor" ]] || fail '无法记录 journal 游标'
+  printf '断网前 FRPC MainPID / InvocationID：%s\n' "$original"
+  read -r -p '拔掉网线并断开所有备用出口后按回车：' _ </dev/tty || fail '断网测试已取消'
+  ip -br link
+  for ((i=0; i<=12; i++)); do
+    if frps_reachable; then fail 'FRPS 仍可达；核对是否还有其他出口'; fi
+    metrics_ok || fail '断网期间本机 /metrics 未正常响应'
+    [[ "$(unit_identity frpc.service)" == "$original" &&
+       "$(unit_identity frpc-watchdog.service)" == "$watcher" ]] ||
+      fail '断网期间 FRPC 或守护进程身份发生变化'
+    if (( i < 12 )); then sleep 10; fi
+  done
+  logs=$(watchdog_since "$cursor") || fail '无法读取本轮守护日志'
+  if grep -Fq 'FRPC watchdog requested recovery' <<< "$logs"; then
+    fail '守护在断网期间发起了恢复；请保存本轮日志'
+  fi
+  echo '通过：断网至少 120 秒，指标正常，FRPC 和守护进程均未更换'
+  read -r -p '重新接好网络，待网络恢复后按回车：' _ </dev/tty || fail '请手动恢复网络'
+  frps_reachable || fail 'FRPS 尚不可达；恢复链路后再进入假死测试'
+)
+```
+
+预期：断网期间测试 FRPS 不可达，`/metrics` 每次均正常，主进程身份不变且本轮没有恢复请求。如失败或取消，先**接回网络**，确认 FRPS 可达，再查看 `sudo journalctl -b -u frpc.service -u frpc-watchdog.service --no-pager`。若是 FRPC 自行退出并被 systemd 拉起，和守护发起重启是不同故障，本轮仍不能判为通过。
+
+#### 4. 假死后由守护恢复
+
+网络已恢复且 FRPC 正常后再执行。本块只暂停 `frpc.service` 的主进程，不停服务、不重启设备。失败或取消时，只有仍匹配原 `MainPID` 和 `InvocationID` 才自动发送 `SIGCONT`。
+
+```bash
+(
+  set -euo pipefail
+  sudo -v
+  wait_for_recovery_cooldown || fail '等待中又发生恢复，请先排查'
+  sudo -v
+  expect_watchdog active enabled && metrics_ok || fail '假死测试前守护与指标必须正常'
+  original=$(unit_identity frpc.service) || fail '无法确认 FRPC 主进程'
+  cursor=$(journal_cursor) && [[ -n "$cursor" ]] || fail '无法记录 journal 游标'
+  resume_original() {
+    local rc=$? current
+    trap - EXIT INT TERM
+    if current=$(unit_identity frpc.service) && [[ "$current" == "$original" ]]; then
+      if sudo -n /bin/kill -CONT "${original%% *}"; then
+        echo '清理：已恢复仍匹配原身份的 FRPC 主进程。' >&2
+      else
+        echo '清理失败：请在本地核对原进程身份后恢复，不要继续验收。' >&2
+        rc=1
+      fi
+    fi
+    exit "$rc"
+  }
+  trap resume_original EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [[ "$(unit_identity frpc.service)" == "$original" ]] || fail 'FRPC 已更换，未发送暂停信号'
+  sudo -n systemctl kill --kill-whom=main --signal=SIGSTOP frpc.service ||
+    fail '无法暂停 FRPC 主进程'
+  metrics_transport_is 28 && [[ "$(unit_identity frpc.service)" == "$original" ]] ||
+    fail '没有同时观察到原进程仍在和 /metrics 超时'
+  printf '已暂停 FRPC MainPID / InvocationID：%s\n' "$original"
+
+  deadline=$((SECONDS + 120))
+  while (( SECONDS < deadline )); do
+    if current=$(unit_identity frpc.service) &&
+       [[ "${current%% *}" != "${original%% *}" && "${current#* }" != "${original#* }" ]] &&
+       systemctl is-active --quiet frpc.service && metrics_ok; then
+      logs=$(watchdog_since "$cursor") || fail '无法读取本轮守护日志'
+      printf '%s\n' "$logs"
+      for n in 1 2 3; do
+        grep -Eq "FRPC watchdog did not receive a local response.*consecutive_failures=$n([[:space:]]|$)" <<< "$logs" ||
+          fail '日志未记录本轮连续 3 次探测失败'
+      done
+      grep -Eq 'FRPC watchdog requested recovery.*action=restart([[:space:]]|$)' <<< "$logs" ||
+        fail '未能证明是守护发起重启'
+      trap - EXIT INT TERM
+      printf '通过：守护恢复了 FRPC，新 MainPID / InvocationID：%s；/metrics 正常\n' "$current"
+      exit 0
+    fi
+    sleep 4
+  done
+  watchdog_since "$cursor" >&2 || true
+  fail '120 秒内未观察到守护恢复；检查宽限期、冷却记录和守护日志'
+)
+```
+
+预期：暂停后为 `curl exit=28 HTTP=000`，并且 FRPC 的身份未变；随后日志记录连续失败 1、2、3 次和 `action=restart`，新 FRPC 的身份变化，指标恢复。如果清理失败，先在本地运行 `systemctl show frpc.service -p MainPID -p InvocationID`，仅在仍与暂停前记录一致时执行 `sudo systemctl kill --kill-whom=main --signal=SIGCONT frpc.service`。手工恢复只用于排障，不算本轮通过。[systemctl 信号选项](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html#--kill-whom=) · [journal 游标选项](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html#--after-cursor=)
+
+#### 5. 刷新关闭指标，守护自动停止并禁用
+
+把该设备 `/api/config/update` 返回的现有 `[metricsServer]` 表替换为以下内容（不要追加第二个同名表）。发布后执行：
+
+```toml
+[metricsServer]
+addr = "127.0.0.1"
+port = 0
+pprofEnable = false
+```
+
+```bash
+(
+  set -euo pipefail
+  sudo -v
+  sudo -n systemctl start "$REFRESH_SERVICE" || fail '刷新失败；查看刷新日志'
+  sudo -n test ! -e /etc/frp/.refresh_pending || fail '刷新尚未提交'
+  systemctl is-active --quiet frpc.service || fail 'FRPC 未保持运行'
+  expect_watchdog inactive disabled || fail '守护未随配置自动停止并禁用'
+  metrics_transport_is 7 || fail '指标端口仍可达；检查实际生效配置和端口占用'
+  echo '通过：关闭指标后守护自动停止并禁用，FRPC 正常运行'
+)
+```
+
+预期：FRPC 仍为 `active`，守护回到 `inactive/disabled`，指标连接被拒绝。失败时查看 `refresh_frpc_config.service` 和 `frpc-watchdog.service` 的 journal，不要手动停用守护来代替验收。
+
+**收尾（成功、失败或中途取消均需执行）**：确认网络已恢复、没有被暂停的原 FRPC 进程；先在服务端恢复该测试设备的原始首启与刷新配置，再执行下面的命令。若当前正在处理刷新恢复事务，先完成故障处理。
+
+```bash
+(
+  set -euo pipefail
+  sudo -v
+  case "${TIMER_BEFORE:-}" in
+    active|inactive) ;;
+    *) fail '未记录原定时器状态，请先人工确认，不要猜测' ;;
+  esac
+  sudo -n systemctl start "$REFRESH_SERVICE" || fail '恢复原配置失败；修复后重试收尾'
+  if [[ "$TIMER_BEFORE" == active ]]; then
+    sudo -n systemctl start "$REFRESH_TIMER"
+  else
+    sudo -n systemctl stop "$REFRESH_TIMER"
+  fi
+  [[ "$(systemctl show "$REFRESH_TIMER" -p ActiveState --value)" == "$TIMER_BEFORE" ]] ||
+    fail '定时器未恢复到原状态'
+  systemctl show "$REFRESH_TIMER" -p ActiveState -p UnitFileState
+  echo '收尾完成：已刷新回原配置，定时器已恢复原运行状态'
+)
+```
+
+预期：恢复原始 FRPC 配置，刷新定时器的运行状态与测试前一致，开机启用设置未改动。若刷新失败，先核对网络、服务端原配置和回滚状态，再重试收尾。
 
 ## 6. 配置服务协议
 
@@ -544,6 +871,44 @@ sudo systemctl start refresh_frpc_config.service
 
 日志使用 systemd journal，不打印密码、Authorization 头或完整配置响应。若配置服务持续返回 JSON，首启不会完成，必须先提供兼容 TOML 服务或另行改造接口协议。
 
+### FRPC 守护：服务端配置与维护
+
+仅新版镜像首启会安装守护单元；没有该单元的旧设备执行刷新时不会自动安装。要启用守护，让配置服务在 `/api/config/init` 或 `/api/config/update` 的 TOML 中下发 [`metricsServer`](https://github.com/fatedier/frp/blob/v0.72.0/conf/frpc_full_example.toml)。新旧设备并存时，按请求里的 `version` 参数区分，仅向支持该字段的客户端下发。设备不会改写下发的 TOML：
+
+```toml
+[metricsServer]
+addr = "127.0.0.1"
+port = 7501
+# 可选：以下两项必须同时配置，或同时省略。正式部署应给每台设备使用独立口令。
+# user = "frpc-watchdog"
+# password = "REPLACE_WITH_A_UNIQUE_DEVICE_SECRET"
+pprofEnable = false
+```
+
+守护只接受 `127.0.0.1`（地址可省略）、端口 `1–65535`、本机 HTTP，以及无认证或成对配置的用户名和口令；不启用 TLS 或 pprof。缺少该表、端口为 `0` 或配置不合规时，守护停止并禁用，FRPC 不受守护状态影响。刷新成功启用指标后会自动启动守护，无需重启树莓派。不要把指标端口暴露到局域网，也不要将其映射成 FRP 代理。
+
+探测使用本机 `GET /metrics`，要求返回 HTTP 200 和有效的 Go 运行时指标，如 [`go_goroutines`](https://github.com/fatedier/frp/blob/v0.72.0/pkg/metrics/text/runtime.go)；不检查 FRPS 在线或代理是否可用。启动或换进程后至少等 60 秒；每次探测最多 3 秒，连续 3 次连接失败或超时才重启。认证、路径和响应格式异常只告警。守护每次恢复尝试至少间隔 5 分钟；FRPC 退出仍由 systemd 原有策略处理。
+
+```bash
+sudo /usr/local/bin/frp-init status
+sudo journalctl -u frpc-watchdog.service -u frpc.service -b -n 100 --no-pager
+```
+
+如果守护未启用或报告探针异常，先核对服务端 TOML、端口、认证和 FRPC 版本；修正后运行 `sudo systemctl start refresh_frpc_config.service` 或等待自动刷新。维护时先停止刷新定时器和刷新服务，再停守护，避免刷新重新启动守护。通过 FRPC 隧道管理时，请改用本地终端或独立管理链路执行。
+
+```bash
+# 暂停
+sudo systemctl stop refresh_frpc_config.timer
+sudo systemctl stop refresh_frpc_config.service
+sudo systemctl stop frpc-watchdog.service
+sudo systemctl stop frpc.service
+
+# 恢复
+sudo systemctl start frpc.service
+sudo systemctl start refresh_frpc_config.timer
+sudo systemctl start refresh_frpc_config.service  # 按生效配置恢复守护，不强行启动
+```
+
 ## 8. 卸载与遗留系统设置
 
 ```bash
@@ -554,6 +919,6 @@ sudo /usr/local/bin/frp-init uninstall
 
 ## 验证范围
 
-仓库自动化测试通过临时 rootfs、模拟系统命令和模拟 HTTPS 服务验证注入、首启重试、配置校验、刷新回滚、卸载与 systemd 单元调用 Go；Linux 上还验证操作锁。`go test ./...`、`go vet ./...` 和交叉构建只能证明代码与构建流程，**不能替代**在目标 Raspberry Pi OS 镜像及真实设备上对首次启动、断网恢复、定时刷新和配置服务器联通的验收。
+仓库自动化测试通过临时 rootfs、模拟系统命令和本机 HTTP(S) 服务验证注入、首启重试、配置校验、刷新回滚、卸载与守护；Linux 上还验证操作锁。宿主机测试不能替代[第 5.1 节的守护实机验收](#51-frpc-守护实机验收)。
 
 2026-12-14 在 Ubuntu 22.04.4 x86_64 宿主机上，以 Raspberry Pi OS Lite arm64 镜像的**未压缩 `.img` 输入分支**完成了一次离线演练：源文件校验与无覆盖复制、loop 分区识别、只读检查 rootfs、注入及相同参数重复注入、文件权限和 systemd 链接核对、先卸载再释放 loop、`xz` 压缩及 SHA256／解压内容校验均通过。还验证了工作镜像或压缩包已存在时会拒绝覆盖，以及第 3 节的验证标记和镜像内占位配置均能阻断烧录。演练使用 `https://config.example.com` 占位地址，产物**不可直接烧录部署**；`.img.xz` 输入分支、`dd`／Imager 实际写盘与写后读回、真实树莓派首启和配置服务器联调未在这次演练中验证。

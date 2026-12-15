@@ -62,8 +62,28 @@ ExecStart=/usr/local/bin/frpc -c /etc/frp/frpc.toml
 # FRPC 异常退出后由 systemd 保持其运行。
 Restart=always
 RestartSec=5s
+TimeoutStopSec=15s
 # 与原脚本保持一致的文件描述符上限。
 LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+`
+
+// WatchdogUnit supplements FRPCUnit's exit recovery with a local liveness check.
+const WatchdogUnit = `[Unit]
+Description=FRPC local liveness watchdog
+After=local-fs.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/frp-init watchdog
+User=root
+Restart=always
+RestartSec=5s
+TimeoutStopSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

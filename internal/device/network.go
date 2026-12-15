@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,8 @@ type HTTPDoer interface {
 
 // versionPattern 从不同版本的 frpc -v 输出中提取数字版本号。
 var versionPattern = regexp.MustCompile(`\d+\.\d+(?:\.\d+)?`)
+
+var stableFRPCVersionPattern = regexp.MustCompile(`^(?:frpc version )?v?((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 
 // client 构造默认验证证书的 HTTP 客户端，并按需附加镜像预置的私有 CA。
 func (r *Runner) client() (HTTPDoer, error) {
@@ -95,6 +98,36 @@ func (r *Runner) version(ctx context.Context) (string, error) {
 	return v, nil
 }
 
+// New installations require metricsServer support. Keep the legacy version
+// extraction on refresh so a previously provisioned device can still update.
+func (r *Runner) requireMetricsFRPC(ctx context.Context) (string, error) {
+	out, err := r.command(ctx, "", "/usr/local/bin/frpc", "-v")
+	if err != nil {
+		return "", fmt.Errorf("check FRPC version: %w", err)
+	}
+	return metricsFRPCVersion(out)
+}
+
+func metricsFRPCVersion(out string) (string, error) {
+	match := stableFRPCVersionPattern.FindStringSubmatch(strings.TrimSpace(out))
+	incompatible := errors.New("new images require a stable FRPC v0.72.0 or later; replace the FRPC binary and retry")
+	if match == nil {
+		return "", incompatible
+	}
+	var parts [3]uint64
+	for i := range parts {
+		value, err := strconv.ParseUint(match[i+2], 10, 64)
+		if err != nil {
+			return "", incompatible
+		}
+		parts[i] = value
+	}
+	if parts[0] == 0 && parts[1] < 72 {
+		return "", incompatible
+	}
+	return match[1], nil
+}
+
 // validFRPCConfig 要求响应是可解析的 TOML，且至少包含一个 [[proxies]] 项。
 func validFRPCConfig(data []byte) error {
 	if len(data) == 0 {
@@ -104,7 +137,8 @@ func validFRPCConfig(data []byte) error {
 		Proxies []map[string]any `toml:"proxies"`
 	}
 	if _, err := toml.Decode(string(data), &doc); err != nil {
-		return fmt.Errorf("invalid TOML: %w", err)
+		// Parser diagnostics can include literals from the server's credential-bearing TOML.
+		return errors.New("invalid FRPC TOML (details suppressed)")
 	}
 	if len(doc.Proxies) == 0 {
 		return errors.New("FRPC config has no [[proxies]] entries")
@@ -152,7 +186,7 @@ func (r *Runner) fetch(ctx context.Context, endpoint, mac, hostname, version, au
 			continue
 		}
 		// 不记录响应正文；即使服务端返回错误，也关闭并限制读取量。
-		body, readErr := readLimited(response.Body, 1024*1024)
+		body, readErr := readLimited(response.Body, maxFRPCConfigBytes)
 		closeErr := response.Body.Close()
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			lastErr = fmt.Errorf("server returned HTTP %d", response.StatusCode)

@@ -38,7 +38,10 @@ func testRunner(t *testing.T) *Runner {
 	r.Sleep = func(context.Context, time.Duration) error { return nil }
 	r.Command = func(_ context.Context, _ string, name string, args ...string) (string, error) {
 		if name == "/usr/local/bin/frpc" {
-			return "frpc version 0.65.0", nil
+			return "frpc version 0.72.0", nil
+		}
+		if name == "systemctl" && len(args) == 4 && args[0] == "show" && args[3] == watchdogUnit {
+			return disabledWatchdogProperties, nil
 		}
 		return "", nil
 	}
@@ -129,7 +132,7 @@ func TestFirstBootRetriesAndCleansCredentials(t *testing.T) {
 	attempts := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		attempts++
-		if req.URL.Path != "/api/config/init" || req.URL.Query().Get("mac") != "aa:bb:cc:dd:ee:ff" || req.URL.Query().Get("hostname") != c.Hostname || req.URL.Query().Get("version") != "0.65.0" {
+		if req.URL.Path != "/api/config/init" || req.URL.Query().Get("mac") != "aa:bb:cc:dd:ee:ff" || req.URL.Query().Get("hostname") != c.Hostname || req.URL.Query().Get("version") != "0.72.0" {
 			t.Errorf("unexpected request: %s", req.URL)
 		}
 		want := "Basic " + base64.StdEncoding.EncodeToString([]byte(c.Username+":"+c.UserPassword+":"+c.RootPassword))
@@ -157,6 +160,9 @@ func TestFirstBootRetriesAndCleansCredentials(t *testing.T) {
 	}
 	if !r.exists(FirstBootMarker) || r.exists(CredentialsPath) {
 		t.Fatal("marker or credential cleanup incorrect")
+	}
+	if !r.exists(watchdogUnitPath) || r.exists("/etc/systemd/system/multi-user.target.wants/"+watchdogUnit) {
+		t.Fatal("firstboot without metrics must install the watchdog without enabling it")
 	}
 	if r.exists("/etc/systemd/system/firstboot.timer") {
 		t.Fatal("firstboot timer remains")
@@ -198,6 +204,46 @@ func TestFirstBootFailureKeepsCredentialsForTimerRetry(t *testing.T) {
 	}
 	if attempts != 3 || r.exists(FirstBootMarker) || !r.exists(CredentialsPath) || r.exists("/etc/systemd/system/frpc.service") {
 		t.Fatal("failed firstboot must remain retryable without installing FRPC")
+	}
+}
+
+func TestMetricsFRPCVersion(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"0.65.0", ""}, {"0.71.99", ""}, {"0.72", ""}, {"0.72.0-rc.1", ""},
+		{"frpc version 0.73.0-dev", ""}, {"unknown version", ""}, {"build 0.72.0 extra", ""},
+		{"0.72.0", "0.72.0"}, {"frpc version v0.72.13", "0.72.13"}, {"0.102.1", "0.102.1"}, {"1.0.0", "1.0.0"},
+		{"0.72.0+build.1", "0.72.0"}, {"0.72.0-rc.1+build.1", ""},
+	} {
+		got, err := metricsFRPCVersion(tc.raw)
+		if got != tc.want || (err == nil) != (tc.want != "") {
+			t.Errorf("metricsFRPCVersion(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
+func TestFirstBootRejectsOldFRPCBeforeRequest(t *testing.T) {
+	r := testRunner(t)
+	mustWrite(t, r, FirstRunMarker, "done")
+	mustWrite(t, r, "/usr/local/bin/frpc", "old binary")
+	if _, err := r.credentials(); err != nil {
+		t.Fatal(err)
+	}
+	r.Command = func(_ context.Context, _ string, name string, args ...string) (string, error) {
+		if name != "/usr/local/bin/frpc" || strings.Join(args, " ") != "-v" {
+			t.Fatalf("unexpected command: %s %v", name, args)
+		}
+		return "0.71.99", nil
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("old FRPC reached the configuration server")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	r.Config.ServerBaseURL, r.HTTPClient = server.URL, server.Client()
+	err := r.FirstBoot(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "v0.72.0") || !r.exists(CredentialsPath) ||
+		r.exists(FirstBootMarker) || r.exists(FRPCConfigPath) || r.exists(watchdogUnitPath) {
+		t.Fatalf("unexpected firstboot result for old FRPC: %v", err)
 	}
 }
 

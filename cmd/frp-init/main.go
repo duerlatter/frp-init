@@ -1,4 +1,4 @@
-// Package main 提供树莓派设备端 frp-init 的首启、配置刷新和卸载命令入口。
+// Package main 提供树莓派设备端 frp-init 的首启、配置刷新、运行守护和卸载命令入口。
 package main
 
 import (
@@ -17,14 +17,14 @@ import (
 // main 校验子命令与 root 权限；只读 status 不加载配置或进入变更流程。
 func main() {
 	if len(os.Args) < 2 {
-		_, _ = fmt.Fprintln(os.Stderr, "usage: frp-init <firstrun|firstboot|refresh|uninstall> [-config /etc/frp-init/config.json] | frp-init status")
+		_, _ = fmt.Fprintln(os.Stderr, "usage: frp-init <firstrun|firstboot|refresh|uninstall> [-config /etc/frp-init/config.json] | frp-init <status|watchdog>")
 		os.Exit(2)
 	}
 	mode := os.Args[1]
 	configPath := config.Path
-	if mode == "status" {
+	if mode == "status" || mode == "watchdog" {
 		if len(os.Args) != 2 {
-			_, _ = fmt.Fprintln(os.Stderr, "usage: frp-init status")
+			_, _ = fmt.Fprintf(os.Stderr, "usage: frp-init %s\n", mode)
 			os.Exit(2)
 		}
 	} else {
@@ -55,11 +55,11 @@ func main() {
 		}
 		return
 	}
-	// 卸载必须在配置文件损坏或已丢失时仍可执行，因此不依赖配置加载。
-	if mode != "uninstall" {
+	// 卸载和守护均不依赖配置服务连接参数。
+	if mode != "uninstall" && mode != "watchdog" {
 		loadConfig, err := config.LoadConfig(configPath)
 		if err != nil {
-			slog.Error("load loadConfig", "error", err)
+			slog.Error("load device config", "error", err)
 			os.Exit(1)
 		}
 		runner.Config = loadConfig

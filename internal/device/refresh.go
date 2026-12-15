@@ -14,7 +14,7 @@ import (
 )
 
 // Refresh 定时获取最新配置；相同内容不重启，变更失败则恢复旧配置。
-func (r *Runner) Refresh(ctx context.Context) error {
+func (r *Runner) Refresh(ctx context.Context) (err error) {
 	complete, err := r.marker(FirstBootMarker)
 	if err != nil {
 		return err
@@ -26,6 +26,14 @@ func (r *Runner) Refresh(ctx context.Context) error {
 	if err := r.recoverRefresh(ctx); err != nil {
 		return err
 	}
+	// Reconcile even on equal TOML or a network failure, using the latest
+	// confirmed config. A failed watchdog job does not undo a committed refresh.
+	confirmed := true
+	defer func() {
+		if confirmed && ctx.Err() == nil {
+			err = errors.Join(err, r.reconcileWatchdog(ctx))
+		}
+	}()
 	mac, err := r.macAddress()
 	if err != nil {
 		return err
@@ -59,6 +67,7 @@ func (r *Runner) Refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	confirmed = false
 	if err = r.write(RefreshPendingPath, append(state, '\n'), 0600); err != nil {
 		return err
 	}
@@ -70,12 +79,14 @@ func (r *Runner) Refresh(ctx context.Context) error {
 		if clearErr := r.remove(RefreshPendingPath); clearErr != nil {
 			return fmt.Errorf("FRPC started but cannot finalize refresh: %w", clearErr)
 		}
+		confirmed = true
 		slog.Info("FRPC config updated")
 		return nil
 	}
 	if restoreErr := r.recoverRefresh(ctx); restoreErr != nil {
 		return errors.Join(fmt.Errorf("new FRPC config failed: %w", err), restoreErr)
 	}
+	confirmed = true
 	slog.Warn("FRPC config rollback completed")
 	return fmt.Errorf("new FRPC config failed; previous config restored: %w", err)
 }

@@ -13,7 +13,7 @@ import (
 // Uninstall 幂等移除本工具拥有的程序、配置和 systemd 单元，不删除系统用户。
 func (r *Runner) Uninstall(ctx context.Context) error {
 	// 停止服务后再删文件；单元不存在时仍继续清理残留文件。
-	for _, unit := range []string{"firstboot.timer", "refresh_frpc_config.timer", "frpc.service", "frp-init-firstrun.service"} {
+	for _, unit := range []string{watchdogUnit, "firstboot.timer", "refresh_frpc_config.timer", "frpc.service", "frp-init-firstrun.service"} {
 		stopErr := r.systemctl(ctx, "disable", "--now", unit)
 		state, stateErr := r.command(ctx, "", "systemctl", "show", "--property=ActiveState", "--value", unit)
 		if stateErr != nil {
@@ -43,11 +43,13 @@ func (r *Runner) Uninstall(ctx context.Context) error {
 	for _, name := range []string{
 		"/etc/systemd/system/multi-user.target.wants/frp-init-firstrun.service",
 		"/etc/systemd/system/multi-user.target.wants/frpc.service",
+		"/etc/systemd/system/multi-user.target.wants/" + watchdogUnit,
 		"/etc/systemd/system/timers.target.wants/firstboot.timer",
 		"/etc/systemd/system/timers.target.wants/refresh_frpc_config.timer",
 		"/etc/systemd/system/firstboot.service", "/etc/systemd/system/firstboot.timer",
 		"/etc/systemd/system/refresh_frpc_config.service", "/etc/systemd/system/refresh_frpc_config.timer",
 		"/etc/systemd/system/frpc.service", "/etc/systemd/system/frp-init-firstrun.service",
+		watchdogUnitPath, watchdogLastRecovery,
 		"/etc/frp/frpc.toml", "/etc/frp/frpc.toml.bak", RefreshPendingPath, FirstBootMarker,
 		config.Path, "/etc/frp-init/ca.pem", CredentialsPath, FirstRunMarker,
 		aliasFile,

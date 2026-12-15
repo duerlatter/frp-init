@@ -27,6 +27,7 @@ type StatusReport struct {
 	RefreshPending string
 	FRPCService    UnitStatus
 	RefreshTimer   UnitStatus
+	Watchdog       string
 	Healthy        bool
 }
 
@@ -36,16 +37,22 @@ func (s StatusReport) String() string {
 	if s.Healthy {
 		overall = "healthy"
 	}
+	watchdogState := s.Watchdog
+	if watchdogState == "" {
+		watchdogState = "not installed"
+	}
 	return fmt.Sprintf("hostname: %s\n"+
 		"firstrun: %s\n"+
 		"firstboot: %s\n"+
 		"refresh_pending: %s\n"+
 		"frpc.service: load=%s active=%s unit_file=%s\n"+
 		"refresh_frpc_config.timer: load=%s active=%s unit_file=%s\n"+
+		"frpc-watchdog.service: %s\n"+
 		"overall: %s\n",
 		s.Hostname, s.FirstRun, s.FirstBoot, s.RefreshPending,
 		s.FRPCService.LoadState, s.FRPCService.ActiveState, s.FRPCService.UnitFileState,
 		s.RefreshTimer.LoadState, s.RefreshTimer.ActiveState, s.RefreshTimer.UnitFileState,
+		watchdogState,
 		overall)
 }
 
@@ -98,8 +105,43 @@ func (r *Runner) Status(ctx context.Context) (StatusReport, error) {
 	if err != nil {
 		failures = append(failures, err)
 	}
-	s.Healthy = len(failures) == 0 && s.FirstRun == "complete" && s.FirstBoot == "complete" && s.RefreshPending == "none" && s.FRPCService.healthy() && s.RefreshTimer.healthy()
+	s.Watchdog, err = r.watchdogStatus(ctx, s.FirstBoot == "complete" && s.RefreshPending == "none")
+	if err != nil {
+		failures = append(failures, err)
+	}
+	s.Healthy = len(failures) == 0 && s.FirstRun == "complete" && s.FirstBoot == "complete" && s.RefreshPending == "none" && s.FRPCService.healthy() && s.RefreshTimer.healthy() && s.Watchdog != "abnormal"
 	return s, errors.Join(failures...)
+}
+
+func (r *Runner) watchdogStatus(ctx context.Context, ready bool) (string, error) {
+	present, err := r.present(watchdogUnitPath)
+	if err != nil {
+		return "abnormal", fmt.Errorf("inspect watchdog unit file: %w", err)
+	}
+	if !present {
+		return "not installed", nil
+	}
+	state, err := r.unitStatus(ctx, watchdogUnit)
+	if err != nil {
+		return "abnormal", err
+	}
+	if !ready {
+		if watchdogOff(state) {
+			return "disabled", nil
+		}
+		return "abnormal", nil
+	}
+	probe, _, _, err := r.readWatchdogProbe()
+	if err != nil {
+		return "abnormal", fmt.Errorf("inspect FRPC probe config: %w", err)
+	}
+	if probe == nil && watchdogOff(state) {
+		return "disabled", nil
+	}
+	if probe != nil && state.healthy() {
+		return "running", nil
+	}
+	return "abnormal", nil
 }
 
 func unknownUnitStatus() UnitStatus {

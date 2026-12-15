@@ -47,11 +47,11 @@ func (r *Runner) FirstBoot(ctx context.Context) error {
 	if !frpcPresent {
 		return errors.New("frpc binary is missing")
 	}
-	mac, err := r.macAddress()
+	version, err := r.requireMetricsFRPC(ctx)
 	if err != nil {
 		return err
 	}
-	version, err := r.version(ctx)
+	mac, err := r.macAddress()
 	if err != nil {
 		return err
 	}
@@ -65,6 +65,9 @@ func (r *Runner) FirstBoot(ctx context.Context) error {
 		return err
 	}
 	if err = r.write("/etc/systemd/system/frpc.service", []byte(units.FRPCUnit), 0644); err != nil {
+		return err
+	}
+	if err = r.write(watchdogUnitPath, []byte(units.WatchdogUnit), 0644); err != nil {
 		return err
 	}
 	if err = r.write("/etc/systemd/system/refresh_frpc_config.service", []byte(units.RefreshUnit), 0644); err != nil {
@@ -86,7 +89,10 @@ func (r *Runner) FirstBoot(ctx context.Context) error {
 	if err = r.systemctl(ctx, "enable", "--now", "refresh_frpc_config.timer"); err != nil {
 		return err
 	}
-	// FRPC 和刷新定时器都已启用后才写标记，随后才删除本地明文凭证。
+	if err = r.reconcileWatchdog(ctx); err != nil {
+		return err
+	}
+	// 守护和刷新均等待此标记；任何单元安装失败时保留凭证供首启重试。
 	if err = r.write(FirstBootMarker, []byte("done\n"), 0600); err != nil {
 		return err
 	}
