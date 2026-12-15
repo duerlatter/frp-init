@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Ubuntu 宿主机：准备工作镜像，并生成可烧录的压缩包。
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
-  printf '请用 bash script/host/pack-image.sh 运行，不要 source 此脚本。\n' >&2
+  printf '[错误][启动] 请直接运行 pack-image.sh，不能使用 source。\n' >&2
   return 2
 fi
 set -Eeuo pipefail
@@ -34,24 +34,62 @@ COMPILE_DIR=''
 PUBLISH_TEMP=''
 PUBLISH_BACKUP=''
 PUBLISH_FILES=()
+PUBLISHED_ITEMS=()
+LAST_PUBLISH_PHASE=''
+PHASE='宿主机预检'
 
 usage() {
   cat <<'EOF'
-用法：bash script/host/pack-image.sh [--check|--help]
-  无参数   交互选择 FRPC、构建、导入、注入并压缩镜像
-  --check  只读核验 FRPC、镜像及压缩包，不询问、不构建、不注入
+用法：./script/host/pack-image.sh [--check|--help]
+  无参数   交互选择 FRPC、核验或构建程序、导入、注入并压缩镜像
+  --check  只核验已有 FRPC、镜像和压缩包，不询问、不发布产物
+  --help   显示本帮助
 EOF
 }
 
+ui_log() { printf '[%s][%s] %s\n' "$1" "$PHASE" "$2" >&2; }
+info() { ui_log 信息 "$1"; }
+warn() { ui_log 警告 "$1"; }
+
+pack_impact() {
+  local item
+  if (( ${#PUBLISHED_ITEMS[@]} )); then
+    printf '  已发布：' >&2
+    for item in "${PUBLISHED_ITEMS[@]}"; do printf ' %s；' "$item" >&2; done
+    printf '\n' >&2
+  else
+    printf '  已发布：本次没有已确认完成发布的产物。\n' >&2
+  fi
+  if [[ -n "$PUBLISH_TEMP" ]]; then
+    printf '  当前批次：发布未完成，将尝试回滚。\n' >&2
+  elif [[ "$LAST_PUBLISH_PHASE" == "$PHASE" ]]; then
+    printf '  当前阶段的产物已发布；后续操作未完成。\n' >&2
+  else
+    printf '  当前阶段未替换已有产物。\n' >&2
+  fi
+}
+
+report_failure() {
+  ui_log 错误 "$1"
+  pack_impact
+  printf '  下一步：%s\n' "$2" >&2
+}
+
 die() {
-  printf '错误：%s\n下一步：%s\n' "$1" "$2" >&2
+  report_failure "$1" "$2"
   exit 1
+}
+
+unexpected_error() {
+  if (( BASH_SUBSHELL == 0 )); then
+    report_failure "步骤执行失败（第 $2 行，退出码 $1）。" '查看上方命令输出，处理后重新运行。'
+  fi
 }
 
 cleanup_error() {
   CLEANUP_FAILED=1
-  printf '清理失败：%s\n保留检查现场：镜像 %q，挂载点 %q，loop %q。\n下一步：用 findmnt 和 sudo losetup -l -O NAME,BACK-FILE 核对，必要时先卸载再释放本次 loop。\n' \
-    "$1" "$WORK_IMAGE" "$CHECK_MNT" "$CHECK_LOOP" >&2
+  report_failure "临时资源清理失败：$1" '用 findmnt 和 sudo losetup -l -O NAME,BACK-FILE 核对；必要时先卸载，再释放本次 loop。'
+  printf '  保留现场：镜像 %q；挂载点 %q；loop %q。\n' "$WORK_IMAGE" "$CHECK_MNT" "$CHECK_LOOP" >&2
   return 1
 }
 
@@ -88,41 +126,47 @@ release_rootfs() {
 }
 
 cleanup() {
-  local status=$? name
+  local status=$? name rollback_failed=0
   trap - EXIT
   if [[ -n "$PUBLISH_TEMP" ]]; then
     # 发布前已保留旧文件；临时文件消失意味着对应的替换已完成。
     for name in "${PUBLISH_FILES[@]}"; do
       [[ ! -e "$PUBLISH_TEMP/$name" ]] || continue
       if [[ -f "$PUBLISH_BACKUP/$name" ]]; then
-        mv -fT -- "$PUBLISH_BACKUP/$name" "$BUILD/$name" || status=1
+        mv -fT -- "$PUBLISH_BACKUP/$name" "$BUILD/$name" || rollback_failed=1
       else
-        rm -f -- "$BUILD/$name" || status=1
+        rm -f -- "$BUILD/$name" || rollback_failed=1
       fi
     done
-    printf '发布未完成，已尝试恢复旧文件。恢复目录：%q\n' "$PUBLISH_BACKUP" >&2
+    if (( rollback_failed )); then
+      ui_log 错误 '回滚操作未全部完成；不能确认原产物已恢复。'
+      printf '  下一步：保留恢复目录，核对受影响的文件及摘要后再重试。\n' >&2
+    else
+      warn '已执行回滚操作；重试前请核对受影响的产物。'
+    fi
+    printf '  恢复目录：%q\n' "$PUBLISH_BACKUP" >&2
     exit 1
   fi
   (( CLEANUP_FAILED == 0 )) && release_rootfs || exit 1
   if [[ -n "$IMPORT_DIR" ]]; then
     if [[ -d "$IMPORT_DIR/previous" ]]; then
       rm -f -- "$IMPORT_DIR/previous/$IMAGE_NAME" "$IMPORT_DIR/previous/$FRPC_NAME" "$IMPORT_DIR/previous/$FRPC_SUM_NAME" &&
-        rmdir -- "$IMPORT_DIR/previous" || status=1
+        rmdir -- "$IMPORT_DIR/previous" || { warn "无法清理临时备份目录：$IMPORT_DIR/previous"; status=1; }
     fi
     if ! rm -f -- "$IMPORT_DIR/$IMAGE_NAME" "$IMPORT_DIR/ca.pem" "$IMPORT_DIR/$FRPC_NAME" "$IMPORT_DIR/$FRPC_SUM_NAME" ||
       ! rmdir -- "$IMPORT_DIR"; then
-      printf '无法清理导入目录：%q；请核对后手动清理。\n' "$IMPORT_DIR" >&2
+      warn "无法清理临时导入目录：$IMPORT_DIR。确认无挂载后可手动处理。"
       status=1
     fi
   fi
-  if [[ -n "$TMP_DIR" ]]; then rm -rf -- "$TMP_DIR" || status=1; fi
-  if [[ -n "$COMPILE_DIR" ]]; then rm -rf -- "$COMPILE_DIR" || status=1; fi
+  if [[ -n "$TMP_DIR" ]]; then rm -rf -- "$TMP_DIR" || { warn "无法清理压缩临时目录：$TMP_DIR"; status=1; }; fi
+  if [[ -n "$COMPILE_DIR" ]]; then rm -rf -- "$COMPILE_DIR" || { warn "无法清理构建临时目录：$COMPILE_DIR"; status=1; }; fi
   exit "$status"
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'printf "命令失败：第 %d 行：%s。下一步：查看上方错误、挂载和 loop 状态；不要跳过校验。\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+trap 'cancel "已取消当前操作（Ctrl+C）。" 130' INT
+trap 'cancel "当前操作已终止（SIGTERM）。" 143' TERM
+trap 'unexpected_error "$?" "$LINENO"' ERR
 
 [[ $# -le 1 ]] || { usage >&2; exit 2; }
 MODE="${1:-pack}"
@@ -131,6 +175,7 @@ case "$MODE" in
   --help|-h) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
+if [[ "$MODE" == --check ]]; then PHASE='只读核验'; fi
 
 check_validation_marker() {
   [[ ! -e "$MARKER" && ! -L "$MARKER" ]] || die '存在验证专用镜像标记，禁止打包。' '按 README 第 2 节重新注入真实配置并验收；核对后人工归档标记，不要仅删除标记来绕过检查。'
@@ -175,24 +220,25 @@ print(value)
 }
 
 cancel() {
-  printf '已取消当前步骤；已完成并发布的产物保持不变。\n' >&2
-  exit 1
+  info "${1:-已取消当前步骤。}"
+  pack_impact
+  exit "${2:-1}"
 }
 
 menu() {
   local label="$1" default="$2" reuse="$3" redo="$4" input
   while true; do
-    printf '\n%s\n' "$label"
-    [[ -z "$reuse" ]] || printf '  1) %s\n' "$reuse"
-    printf '  2) %s\n  0) 取消\n' "$redo"
-    read -r -p "选择 [$default]：" input <&7 || cancel
+    info "$label"
+    [[ -z "$reuse" ]] || printf '  1) %s\n' "$reuse" >&2
+    printf '  2) %s\n  0) 取消\n' "$redo" >&2
+    read -r -p "操作编号 [回车选 $default]：" input <&7 || cancel
     CHOICE="${input:-$default}"
     case "$CHOICE" in
       0) cancel ;;
       1) [[ -z "$reuse" ]] || return 0 ;;
       2) return 0 ;;
     esac
-    printf '无效选项，请按当前菜单重新选择。\n' >&2
+    warn '操作编号无效。请输入当前菜单显示的编号。'
   done
 }
 
@@ -240,6 +286,7 @@ publish_set() {
     fi
   done
   PUBLISH_TEMP=''
+  LAST_PUBLISH_PHASE="$PHASE"
 }
 
 valid_elf() {
@@ -285,6 +332,7 @@ build_project() {
   [[ "$host" == $'linux\n'"$HOST_ARCH" ]] || die 'Go 工具链与 Linux 宿主机架构不匹配。' '按 README 第 0 节检查 PATH 和 Go 安装。'
   frpc_sha="$(file_sha "$FRPC")"
   COMPILE_DIR="$(mktemp -d "$BUILD/.pack-build.XXXXXX")"
+  info '开始验证 Go 依赖、运行测试与静态检查，然后构建设备端和宿主机程序。'
   (
     cd -- "$ROOT"
     export GOOS=linux GOARCH="$HOST_ARCH" CGO_ENABLED=0 FRP_TEST_FRPC="$FRPC"
@@ -300,7 +348,8 @@ build_project() {
   build_manifest "$COMPILE_DIR" > "$COMPILE_DIR/$MANIFEST"
   mkdir -- "$COMPILE_DIR/previous"
   publish_set "$COMPILE_DIR" "$COMPILE_DIR/previous" "$INIT_NAME" "$STAGE_NAME" "$MANIFEST"
-  printf '项目构建完成，已发布两个 Go 程序及 SHA256 清单。\n'
+  PUBLISHED_ITEMS+=('Go 程序及 SHA256 清单')
+  info "构建及核验通过，已发布 $INIT_NAME、$STAGE_NAME 和 $MANIFEST。"
 }
 
 assert_no_mapping() {
@@ -334,23 +383,24 @@ choose_frpc() {
   safe_destination "$FRPC_CACHE"
   safe_destination "$BUILD/$FRPC_SUM_NAME"
   if digest="$(cached_frpc_sha)"; then
-    menu "步骤 1/5：已核验 FRPC 缓存：$FRPC_CACHE" 1 '复用已保存的 FRPC' '重新输入 FRPC 路径'
+    menu "FRPC 缓存已通过核验：$FRPC_CACHE" 1 '复用已保存的 FRPC' '重新指定 FRPC 文件'
     if [[ "$CHOICE" == 1 ]]; then
       FRPC="$FRPC_CACHE"
       FRPC_SHA="$digest"
+      info '复用已核验的 FRPC 缓存。'
       return 0
     fi
   elif has_frpc_cache; then
-    printf '\n步骤 1/5：FRPC 缓存或其摘要未通过校验，请重新导入。\n'
+    warn 'FRPC 缓存未通过核验，请重新指定二进制文件。'
   else
-    printf '\n步骤 1/5：选择 FRPC 二进制。\n'
+    info '尚无 FRPC 缓存，请指定待注入的二进制文件。'
   fi
 
   while true; do
-    IFS= read -r -p 'FRPC 完整路径（解压后的 Linux arm64 二进制，输入 0 取消）：' source <&7 || cancel
+    IFS= read -r -p 'Linux arm64 FRPC 二进制绝对路径 [0 取消]：' source <&7 || cancel
     [[ "$source" != 0 ]] || cancel
     if [[ "$source" != /* ]] || ! valid_elf "$source" arm64; then
-      printf '请输入现有、可读的 Linux arm64 FRPC 普通文件绝对路径，不要加引号；压缩包请先解压。\n' >&2
+      warn 'FRPC 路径或文件不符合要求。请输入已解压、可读的 Linux arm64 二进制文件的绝对路径，无需引号。'
       continue
     fi
     prepare_workspace
@@ -358,12 +408,13 @@ choose_frpc() {
     cp -- "$source" "$FRPC" || die '无法复制 FRPC。' '检查源文件权限或 build/ 空间后重试。'
     chmod 0600 -- "$FRPC"
     if ! cmp -s -- "$source" "$FRPC" || ! valid_elf "$FRPC" arm64; then
-      printf 'FRPC 副本不一致或无效，请核对源文件后重输。\n' >&2
+      warn 'FRPC 副本没有通过核验。请确认原文件未被并发修改，或另选文件。'
       continue
     fi
     FRPC_SHA="$(file_sha "$FRPC")"
     printf '%s  %s\n' "$FRPC_SHA" "$FRPC_NAME" > "$IMPORT_DIR/$FRPC_SUM_NAME"
     FRPC_PENDING=1
+    info 'FRPC 副本及摘要已核验；将在镜像核验通过后发布。'
     return 0
   done
 }
@@ -385,7 +436,7 @@ copy_image() {
   local source="$1"
   prepare_workspace
   WORK_IMAGE="$IMPORT_DIR/$IMAGE_NAME"
-  printf '准备临时副本：%s\n' "$source"
+  info "准备工作镜像的临时副本，来源：$source"
   case "$source" in
     *.img.xz)
       xz -dc -- "$source" > "$WORK_IMAGE" || die '源镜像解压失败。' '检查压缩文件完整性和 build/ 空间后重试。'
@@ -405,14 +456,14 @@ copy_image() {
 import_source() {
   local source active
   while true; do
-    IFS= read -r -p '源镜像完整路径（.img 或 .img.xz，输入 0 取消）：' source <&7 || cancel
+    IFS= read -r -p '源镜像绝对路径（.img 或 .img.xz）[0 取消]：' source <&7 || cancel
     [[ "$source" != 0 ]] || cancel
     if [[ "$source" == /* && ( "$source" == *.img || "$source" == *.img.xz ) && -f "$source" && -r "$source" && -s "$source" ]]; then
       active="$(sudo losetup -j "$source")" || die '无法查询源镜像 loop 状态。' '核对源文件和 sudo 权限。'
       if [[ -z "$active" ]]; then break; fi
-      printf '源镜像仍有 loop 映射；请先清理或改选其他源镜像。\n' >&2
+      warn '源镜像仍有关联的 loop 设备。请核对挂载并清理对应映射，或改用另一个源镜像。'
     else
-      printf '请输入现有、非空且可读的 .img 或 .img.xz 绝对路径，不要加引号。\n' >&2
+      warn '镜像路径或文件不符合要求。请输入可读、非空的 .img 或 .img.xz 文件的绝对路径，无需引号。'
     fi
   done
   copy_image "$source"
@@ -570,7 +621,7 @@ read_stage_options() {
   local prompt value
   prompt='请输入已验证兼容的 HTTPS 配置服务源地址（0 取消）：'
   if [[ -n "$SERVER_BASE" ]]; then
-    printf '当前 HTTPS 源地址：%s\n' "$SERVER_BASE"
+    info "当前 HTTPS 配置服务源地址：$SERVER_BASE"
     prompt='请输入新 HTTPS 源地址（回车保留当前值，0 取消）：'
   fi
   while true; do
@@ -578,7 +629,7 @@ read_stage_options() {
     [[ "$value" != 0 ]] || cancel
     value="${value:-$SERVER_BASE}"
     if printf '%s' "$value" | https_origin input >/dev/null; then break; fi
-    printf '请输入有效的非占位 HTTPS 源地址，不附带接口路径、参数或凭证。\n' >&2
+    warn 'HTTPS 源地址无效或使用了占位地址。请填写实际源地址，不含接口路径、参数或凭证。'
   done
   STAGE_SERVER="${value%/}"
   STAGE_ARGS=(-server-base "$value")
@@ -605,7 +656,7 @@ read_stage_options() {
           KEEP_CERT="$IMPORT_DIR/ca.pem"
           break
         fi
-        printf '输入不是有效的 PEM 证书文件；请重新选择。\n' >&2
+        warn '无法验证该 PEM 证书。请确认文件存在、可读且格式正确，再重新输入。'
         ;;
     esac
   done
@@ -616,14 +667,15 @@ stage_copy() {
   local replace="$1"
   # 旧镜像只读检查后先释放，再复制；载入的外部源已经是临时副本。
   read_stage_options
-  release_rootfs
+  release_rootfs || exit $?
   if [[ "$WORK_IMAGE" == "$IMAGE" ]]; then copy_image "$IMAGE"; fi
   if [[ "$replace" == yes ]]; then STAGE_ARGS+=(-replace); fi
   check_validation_marker
+  info '开始向临时工作镜像注入 FRPC 配置和启动单元。'
   mount_image rw
   sudo "$BUILD/$STAGE_NAME" -rootfs "$CHECK_MNT" -frp-init "$BUILD/$INIT_NAME" -frpc "$FRPC" "${STAGE_ARGS[@]}" ||
     die '副本注入失败，未替换工作镜像。' '检查上方错误、HTTPS 地址、CA 和构建产物。'
-  release_rootfs
+  release_rootfs || exit $?
   mount_image ro
   inspect_image
   [[ "$IMAGE_STATE" == ready && "${SERVER_BASE%/}" == "$STAGE_SERVER" ]] ||
@@ -650,9 +702,9 @@ archive_matches() {
 pack_archive() {
   local unpacked compressed backup
   TMP_DIR="$(mktemp -d "$BUILD/.pack.XXXXXX")"
-  printf '压缩中，请等待：%s\n' "$IMAGE"
+  info "开始压缩已核验的工作镜像：$IMAGE"
   xz -T0 -c -- "$IMAGE" > "$TMP_DIR/frp-pi.img.xz" ||
-    die 'xz 压缩失败。' '检查空间、内存和磁盘 I/O；已核验的工作镜像及旧压缩产物仍保留。'
+    die 'xz 压缩失败。' '检查空间、内存和磁盘 I/O，再重新打包。'
   xz -t -- "$TMP_DIR/frp-pi.img.xz" || die '新压缩包完整性检查失败。' '检查磁盘或内存后重试。'
   unpacked="$(xz -dc -- "$TMP_DIR/frp-pi.img.xz" | sha256sum)"
   [[ "${unpacked%% *}" == "$IMAGE_SHA" && "$(file_sha "$IMAGE")" == "$IMAGE_SHA" ]] ||
@@ -668,8 +720,14 @@ pack_archive() {
     mkdir -- "$backup"
   fi
   publish_set "$TMP_DIR" "$backup" frp-pi.img.xz frp-pi.img.xz.sha256
-  printf '打包完成：%s\nSHA256：%s\n' "$ARCHIVE" "$compressed"
-  if [[ "$backup" != "$TMP_DIR/previous" ]]; then printf '旧压缩产物已归档：%s\n' "$backup"; fi
+  PUBLISHED_ITEMS+=('压缩包及 SHA256 校验文件')
+  if [[ "$backup" != "$TMP_DIR/previous" ]]; then info "旧压缩产物已归档：$backup"; fi
+  show_package "新压缩包已通过解压内容核验并发布。SHA256：$compressed"
+}
+
+show_package() {
+  info "$1"
+  printf '  压缩包：%s\n  SHA256 校验文件：%s\n' "$ARCHIVE" "$SUM_FILE" >&2
 }
 
 [[ -f "$ROOT/go.mod" ]] || die '找不到项目的 go.mod。' '请从完整项目中运行脚本。'
@@ -722,28 +780,33 @@ if [[ "$LOOP_BACKINGS" == *"$IMAGE (deleted)"* || "$LOOP_BACKINGS" == *"$BUILD/.
 fi
 
 if [[ "$MODE" == pack ]]; then
+  PHASE='1/5 选择 FRPC'
   choose_frpc
+  PHASE='2/5 项目构建'
   for name in "$INIT_NAME" "$STAGE_NAME" "$MANIFEST"; do safe_destination "$BUILD/$name"; done
   if check_build; then
-    menu '步骤 2/5：Go 构建产物和 SHA256 已核验。' 1 '继续使用当前构建产物' '运行完整测试并重新构建'
+    menu 'Go 构建产物的架构、权限及 SHA256 已通过核验。' 1 '复用已核验的构建产物' '运行完整测试并重新构建'
   else
-    menu '步骤 2/5：Go 构建产物缺失、架构不匹配或 SHA256 清单未通过。' 2 '' '运行完整测试并构建'
+    menu 'Go 构建产物缺失或未通过架构、权限、摘要核验，不可复用。' 2 '' '运行完整测试并构建'
   fi
-  if [[ "$CHOICE" == 2 ]]; then build_project; fi
+  if [[ "$CHOICE" == 2 ]]; then build_project; else info '复用已核验的 Go 构建产物。'; fi
 
+  PHASE='3/5 工作镜像'
   if (( HAS_IMAGE )); then
-    menu "步骤 3/5：工作镜像已存在：$IMAGE" 1 '检查并继续使用该工作镜像' '从指定源重新拷贝（新副本核验通过后替换）'
+    menu "检测到工作镜像：$IMAGE" 1 '检查现有工作镜像' '从源文件创建副本（核验通过后再替换）'
     if [[ "$CHOICE" == 2 ]]; then import_source; fi
   else
-    printf '\n步骤 3/5：准备新的工作镜像。\n'
+    info '未发现工作镜像，请选择源镜像文件。'
     import_source
   fi
 else
   load_frpc_for_check
   [[ -f "$BUILD/$INIT_NAME" && -s "$BUILD/$INIT_NAME" && ! -L "$BUILD/$INIT_NAME" ]] ||
     die '缺少设备端构建产物，无法核对镜像。' '请先运行打包向导。'
+  info '检查 FRPC、工作镜像及压缩包是否一致；不发布产物。'
 fi
 
+if [[ "$MODE" == pack ]]; then PHASE='4/5 注入与核验'; fi
 mount_image ro
 inspect_image
 if [[ "$MODE" == --check ]]; then
@@ -751,21 +814,21 @@ if [[ "$MODE" == --check ]]; then
 else
   case "$IMAGE_STATE" in
     ready)
-      menu "步骤 4/5：$IMAGE_REASON" 1 '保留已有注入配置' '在副本上重新注入（允许替换托管内容）'
-      if [[ "$CHOICE" == 2 ]]; then stage_copy yes; fi
+      menu "$IMAGE_REASON" 1 '复用已核验的注入配置' '在副本上重新注入（允许替换托管内容）'
+      if [[ "$CHOICE" == 2 ]]; then stage_copy yes; else info '复用镜像内已核验的注入配置。'; fi
       ;;
     fresh)
-      menu "步骤 4/5：$IMAGE_REASON" 2 '' '注入 FRP 配置'
+      menu "$IMAGE_REASON" 2 '' '在副本上注入 FRP 配置'
       stage_copy no
       ;;
     invalid)
-      menu "步骤 4/5：$IMAGE_REASON" 0 '' '在副本上重新注入（允许替换托管内容）'
+      menu "$IMAGE_REASON" 0 '' '在副本上重新注入（允许替换托管内容）'
       stage_copy yes
       ;;
   esac
 fi
-printf '镜像配置已核验：%s\n' "$SERVER_BASE"
-release_rootfs
+info "镜像内 FRPC、托管文件和配置已通过核验。HTTPS 源地址：$SERVER_BASE"
+release_rootfs || exit $?
 check_validation_marker
 [[ "$(file_sha "$FRPC")" == "$FRPC_SHA" ]] ||
   die '核验期间 FRPC 发生变化，未发布新镜像或 FRPC 缓存。' '停止并发修改后重试。'
@@ -782,29 +845,36 @@ if (( ${#media_files[@]} )); then
   # 镜像与 FRPC 一同发布，避免注入或发布失败使旧镜像失去匹配的缓存。
   mkdir -- "$IMPORT_DIR/previous"
   publish_set "$IMPORT_DIR" "$IMPORT_DIR/previous" "${media_files[@]}"
-  if [[ "$WORK_IMAGE" != "$IMAGE" ]]; then printf '已发布核验通过的工作镜像：%s\n' "$IMAGE"; fi
+  if [[ "$WORK_IMAGE" != "$IMAGE" ]]; then
+    PUBLISHED_ITEMS+=('工作镜像')
+    info "已发布工作镜像：$IMAGE"
+  fi
   WORK_IMAGE="$IMAGE"
-  if (( FRPC_PENDING )); then printf '已发布 FRPC 缓存及 SHA256：%s\n' "$FRPC_CACHE"; fi
+  if (( FRPC_PENDING )); then
+    PUBLISHED_ITEMS+=('FRPC 缓存及 SHA256 校验文件')
+    info "已发布与工作镜像匹配的 FRPC 缓存：$FRPC_CACHE"
+  fi
 fi
 
+if [[ "$MODE" == pack ]]; then PHASE='5/5 压缩校验'; fi
 IMAGE_SHA="$(file_sha "$IMAGE")"
 if archive_matches; then
   if [[ "$MODE" == --check ]]; then
-    printf '只读核验通过：镜像与压缩包一致。\n'
+    show_package '只读核验通过：FRPC、工作镜像与压缩包一致。'
     exit 0
   fi
-  menu '步骤 5/5：已有压缩包和 SHA256 与工作镜像一致。' 1 '继续使用已有压缩包' '重新压缩并归档旧文件'
+  menu '已有压缩包通过 SHA256 和解压内容核验。' 1 '复用现有压缩包和校验文件' '重新压缩并归档旧产物'
   if [[ "$CHOICE" == 1 ]]; then
-    printf '直接复用：%s\n' "$ARCHIVE"
+    show_package '复用已核验的压缩包和校验文件。'
     exit 0
   fi
 elif [[ "$MODE" == --check ]]; then
   die '压缩包缺失或校验结果与工作镜像不一致。' '运行打包向导生成或重建。'
 else
   if [[ -e "$ARCHIVE" || -e "$SUM_FILE" ]]; then
-    menu '步骤 5/5：已有压缩产物不完整或与当前工作镜像不一致。' 0 '' '重建并归档旧文件'
+    menu '现有压缩产物不完整或与当前镜像不一致，不可复用。' 0 '' '重建并归档旧产物'
   else
-    menu '步骤 5/5：缺少压缩包。' 2 '' '生成压缩包及 SHA256'
+    menu '尚无压缩包及校验文件。' 2 '' '生成压缩包和 SHA256 校验文件'
   fi
 fi
 safe_destination "$ARCHIVE"
