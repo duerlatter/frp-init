@@ -10,6 +10,8 @@ import (
 	"testing"
 )
 
+var ServerBaseURL = "https://config.example.com"
+
 func arm64Fixture() []byte {
 	b := make([]byte, 121)
 	copy(b, []byte{0x7f, 'E', 'L', 'F'})
@@ -53,7 +55,7 @@ func TestStageGenericImageIdempotently(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	o := Options{RootFS: root, InitBinary: init, FRPCBinary: frpc, ServerBaseURL: "https://p.ckj.ink"}
+	o := Options{RootFS: root, InitBinary: init, FRPCBinary: frpc, ServerBaseURL: ServerBaseURL}
 	for i := 0; i < 2; i++ {
 		if err := Stage(o); err != nil {
 			t.Fatal(err)
@@ -63,7 +65,7 @@ func TestStageGenericImageIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(config), "https://p.ckj.ink") {
+	if !strings.Contains(string(config), ServerBaseURL) {
 		t.Fatal("server origin not staged")
 	}
 	info, err := os.Stat(filepath.Join(root, "usr/local/bin/frp-init"))
@@ -100,7 +102,7 @@ func TestStageRejectsWrongArchitecture(t *testing.T) {
 	if err := os.WriteFile(bin, []byte("not arm64"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Stage(Options{RootFS: root, InitBinary: bin, FRPCBinary: bin, ServerBaseURL: "https://p.ckj.ink"}); err == nil {
+	if err := Stage(Options{RootFS: root, InitBinary: bin, FRPCBinary: bin, ServerBaseURL: ServerBaseURL}); err == nil {
 		t.Fatal("accepted wrong binary")
 	}
 }
@@ -124,7 +126,7 @@ func TestStagePreflightsBothBinaries(t *testing.T) {
 	if err := os.WriteFile(frpc, []byte("wrong"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Stage(Options{RootFS: root, InitBinary: init, FRPCBinary: frpc, ServerBaseURL: "https://p.ckj.ink"}); err == nil {
+	if err := Stage(Options{RootFS: root, InitBinary: init, FRPCBinary: frpc, ServerBaseURL: ServerBaseURL}); err == nil {
 		t.Fatal("accepted wrong FRPC binary")
 	}
 	if _, err := os.Stat(filepath.Join(root, "usr/local/bin/frp-init")); !os.IsNotExist(err) {
@@ -168,7 +170,7 @@ func stageFixture(t *testing.T) (Options, string) {
 			t.Fatal(err)
 		}
 	}
-	return Options{RootFS: root, InitBinary: init, FRPCBinary: frpc, ServerBaseURL: "https://config.example.com"}, root
+	return Options{RootFS: root, InitBinary: init, FRPCBinary: frpc, ServerBaseURL: ServerBaseURL}, root
 }
 
 func TestStageRejectsDifferentManagedContentUnlessReplace(t *testing.T) {
