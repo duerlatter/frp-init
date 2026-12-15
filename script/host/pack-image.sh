@@ -8,14 +8,21 @@ set -Eeuo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 BUILD="$ROOT/build"
-IMAGE="$BUILD/frp-pi.img"
+IMAGE_NAME=frp-pi.img
+IMAGE="$BUILD/$IMAGE_NAME"
 ARCHIVE="$BUILD/frp-pi.img.xz"
 SUM_FILE="$ARCHIVE.sha256"
 MARKER="$BUILD/VALIDATION_ONLY_DO_NOT_FLASH.txt"
 INIT_NAME=frp-init-linux-arm64
 STAGE_NAME=stage-image
 MANIFEST=build-artifacts.sha256
-FRPC="$ROOT/assets/frpc-linux-arm64"
+FRPC_NAME=frpc-linux-arm64
+FRPC_SUM_NAME="$FRPC_NAME.sha256"
+FRPC_CACHE="$BUILD/$FRPC_NAME"
+FRPC_LEGACY="$ROOT/assets/$FRPC_NAME"
+FRPC=''
+FRPC_SHA=''
+FRPC_PENDING=0
 WORK_IMAGE="$IMAGE"
 CHECK_MNT=''
 CHECK_LOOP=''
@@ -31,8 +38,8 @@ PUBLISH_FILES=()
 usage() {
   cat <<'EOF'
 用法：bash script/host/pack-image.sh [--check|--help]
-  无参数   交互选择构建、导入、注入和压缩步骤
-  --check  只读核验已有镜像和压缩包，不询问、不构建、不注入
+  无参数   交互选择 FRPC、构建、导入、注入并压缩镜像
+  --check  只读核验 FRPC、镜像及压缩包，不询问、不构建、不注入
 EOF
 }
 
@@ -98,7 +105,12 @@ cleanup() {
   fi
   (( CLEANUP_FAILED == 0 )) && release_rootfs || exit 1
   if [[ -n "$IMPORT_DIR" ]]; then
-    if ! rm -f -- "$IMPORT_DIR/frp-pi.img" "$IMPORT_DIR/ca.pem" || ! rmdir -- "$IMPORT_DIR"; then
+    if [[ -d "$IMPORT_DIR/previous" ]]; then
+      rm -f -- "$IMPORT_DIR/previous/$IMAGE_NAME" "$IMPORT_DIR/previous/$FRPC_NAME" "$IMPORT_DIR/previous/$FRPC_SUM_NAME" &&
+        rmdir -- "$IMPORT_DIR/previous" || status=1
+    fi
+    if ! rm -f -- "$IMPORT_DIR/$IMAGE_NAME" "$IMPORT_DIR/ca.pem" "$IMPORT_DIR/$FRPC_NAME" "$IMPORT_DIR/$FRPC_SUM_NAME" ||
+      ! rmdir -- "$IMPORT_DIR"; then
       printf '无法清理导入目录：%q；请核对后手动清理。\n' "$IMPORT_DIR" >&2
       status=1
     fi
@@ -202,6 +214,13 @@ publish_set() {
   for name in "$@"; do
     safe_destination "$BUILD/$name"
     [[ -s "$temp/$name" && ! -L "$temp/$name" ]] || die "缺少待发布文件：$name" '检查临时产物后重试。'
+    if [[ "$name" == "$IMAGE_NAME" ]]; then
+      if (( HAS_IMAGE )); then
+        [[ "$IMAGE" -ef "/proc/$$/fd/9" ]] || die '原工作镜像路径已变化。' '停止并发操作后重试。'
+      else
+        [[ ! -e "$IMAGE" ]] || die '工作镜像已由其他操作创建，不会覆盖。' '核对已有镜像后重试。'
+      fi
+    fi
     if [[ -e "$BUILD/$name" ]]; then
       ln -T -- "$BUILD/$name" "$backup/$name" || die "无法备份 $name" '检查 build/ 权限与文件系统。'
     fi
@@ -210,16 +229,25 @@ publish_set() {
   PUBLISH_BACKUP="$backup"
   PUBLISH_TEMP="$temp"
   for name in "$@"; do
-    mv -fT -- "$temp/$name" "$BUILD/$name" || die "无法发布 $name" '检查 build/ 权限与空间；脚本会尝试恢复旧文件。'
+    safe_destination "$BUILD/$name"
+    if [[ -e "$backup/$name" ]]; then
+      [[ "$BUILD/$name" -ef "$backup/$name" ]] && mv -fT -- "$temp/$name" "$BUILD/$name" ||
+        die "无法替换 $name，或原路径已变化。" '检查 build/ 权限与并发操作；脚本会尝试恢复旧文件。'
+    else
+      # GNU mv -n 在跳过已存在文件时也可能返回成功，再确认临时文件已移走。
+      mv -nT -- "$temp/$name" "$BUILD/$name" && [[ ! -e "$temp/$name" ]] ||
+        die "无法发布 $name，或目标已被创建。" '检查 build/ 权限与并发操作；不会覆盖新出现的文件。'
+    fi
   done
   PUBLISH_TEMP=''
 }
 
 valid_elf() {
   local path="$1" arch="$2" info
-  [[ -f "$path" && -s "$path" && ! -L "$path" ]] || return 1
+  [[ -f "$path" && -r "$path" && -s "$path" && ! -L "$path" ]] || return 1
   info="$(LC_ALL=C file -b -- "$path")" || return 1
   [[ "$info" == 'ELF 64-bit LSB '*executable* ]] || return 1
+  [[ "$info" == *'version 1 (SYSV)'* || "$info" == *'version 1 (GNU/Linux)'* ]] || return 1
   case "$arch" in
     amd64) [[ "$info" == *x86-64* ]] ;;
     arm64) [[ "$info" == *'ARM aarch64'* ]] ;;
@@ -228,20 +256,25 @@ valid_elf() {
 }
 
 build_manifest() {
-  local dir="$1" init_sha stage_sha frpc_sha
+  local dir="$1" init_sha stage_sha
   init_sha="$(file_sha "$dir/$INIT_NAME")" || return 1
   stage_sha="$(file_sha "$dir/$STAGE_NAME")" || return 1
-  frpc_sha="$(file_sha "$FRPC")" || return 1
-  printf '%s  build/%s\n%s  build/%s\n%s  assets/frpc-linux-arm64\n' \
-    "$init_sha" "$INIT_NAME" "$stage_sha" "$STAGE_NAME" "$frpc_sha"
+  printf '%s  build/%s\n%s  build/%s\n' "$init_sha" "$INIT_NAME" "$stage_sha" "$STAGE_NAME"
 }
 
 check_build() {
   local manifest
+  local lines=()
   [[ -f "$BUILD/$MANIFEST" && ! -L "$BUILD/$MANIFEST" && -x "$BUILD/$INIT_NAME" && -x "$BUILD/$STAGE_NAME" ]] || return 1
   valid_elf "$BUILD/$INIT_NAME" arm64 && valid_elf "$BUILD/$STAGE_NAME" "$HOST_ARCH" || return 1
   manifest="$(build_manifest "$BUILD")" || return 1
-  [[ "$(cat "$BUILD/$MANIFEST")" == "$manifest" ]]
+  mapfile -t lines < "$BUILD/$MANIFEST" || return 1
+  case "${#lines[@]}" in
+    2) ;;
+    3) [[ "${lines[2]}" =~ ^[a-f0-9]{64}'  assets/frpc-linux-arm64'$ ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  [[ "${lines[0]}"$'\n'"${lines[1]}" == "$manifest" ]]
 }
 
 build_project() {
@@ -254,7 +287,7 @@ build_project() {
   COMPILE_DIR="$(mktemp -d "$BUILD/.pack-build.XXXXXX")"
   (
     cd -- "$ROOT"
-    export GOOS=linux GOARCH="$HOST_ARCH" CGO_ENABLED=0
+    export GOOS=linux GOARCH="$HOST_ARCH" CGO_ENABLED=0 FRP_TEST_FRPC="$FRPC"
     go mod download && go mod verify && go test -count=1 ./... &&
       CGO_ENABLED=1 go test -race -count=1 ./... && go vet ./... &&
       GOARCH=arm64 go build -trimpath -o "$COMPILE_DIR/$INIT_NAME" ./cmd/frp-init &&
@@ -282,10 +315,76 @@ prepare_workspace() {
   fi
 }
 
+has_frpc_cache() {
+  [[ -e "$FRPC_CACHE" || -L "$FRPC_CACHE" || -e "$BUILD/$FRPC_SUM_NAME" || -L "$BUILD/$FRPC_SUM_NAME" ]]
+}
+
+cached_frpc_sha() {
+  local sum="$BUILD/$FRPC_SUM_NAME" digest
+  local lines=()
+  [[ -f "$sum" && -r "$sum" && ! -L "$sum" ]] && valid_elf "$FRPC_CACHE" arm64 || return 1
+  mapfile -t lines < "$sum" || return 1
+  digest="$(file_sha "$FRPC_CACHE")" || return 1
+  (( ${#lines[@]} == 1 )) && [[ "${lines[0]}" == "$digest  $FRPC_NAME" ]] || return 1
+  printf '%s\n' "$digest"
+}
+
+choose_frpc() {
+  local source digest
+  safe_destination "$FRPC_CACHE"
+  safe_destination "$BUILD/$FRPC_SUM_NAME"
+  if digest="$(cached_frpc_sha)"; then
+    menu "步骤 1/5：已核验 FRPC 缓存：$FRPC_CACHE" 1 '复用已保存的 FRPC' '重新输入 FRPC 路径'
+    if [[ "$CHOICE" == 1 ]]; then
+      FRPC="$FRPC_CACHE"
+      FRPC_SHA="$digest"
+      return 0
+    fi
+  elif has_frpc_cache; then
+    printf '\n步骤 1/5：FRPC 缓存或其摘要未通过校验，请重新导入。\n'
+  else
+    printf '\n步骤 1/5：选择 FRPC 二进制。\n'
+  fi
+
+  while true; do
+    IFS= read -r -p 'FRPC 完整路径（解压后的 Linux arm64 二进制，输入 0 取消）：' source <&7 || cancel
+    [[ "$source" != 0 ]] || cancel
+    if [[ "$source" != /* ]] || ! valid_elf "$source" arm64; then
+      printf '请输入现有、可读的 Linux arm64 FRPC 普通文件绝对路径，不要加引号；压缩包请先解压。\n' >&2
+      continue
+    fi
+    prepare_workspace
+    FRPC="$IMPORT_DIR/$FRPC_NAME"
+    cp -- "$source" "$FRPC" || die '无法复制 FRPC。' '检查源文件权限或 build/ 空间后重试。'
+    chmod 0600 -- "$FRPC"
+    if ! cmp -s -- "$source" "$FRPC" || ! valid_elf "$FRPC" arm64; then
+      printf 'FRPC 副本不一致或无效，请核对源文件后重输。\n' >&2
+      continue
+    fi
+    FRPC_SHA="$(file_sha "$FRPC")"
+    printf '%s  %s\n' "$FRPC_SHA" "$FRPC_NAME" > "$IMPORT_DIR/$FRPC_SUM_NAME"
+    FRPC_PENDING=1
+    return 0
+  done
+}
+
+load_frpc_for_check() {
+  if has_frpc_cache; then
+    FRPC_SHA="$(cached_frpc_sha)" ||
+      die 'FRPC 缓存或 SHA256 校验失败。' '运行打包向导重新选择 FRPC，不会回退到旧文件。'
+    FRPC="$FRPC_CACHE"
+  else
+    valid_elf "$FRPC_LEGACY" arm64 ||
+      die '找不到可用于核验镜像的 FRPC 缓存。' '运行打包向导导入匹配的 FRPC；只有历史镜像可使用原 assets 文件。'
+    FRPC="$FRPC_LEGACY"
+    FRPC_SHA="$(file_sha "$FRPC")"
+  fi
+}
+
 copy_image() {
   local source="$1"
   prepare_workspace
-  WORK_IMAGE="$IMPORT_DIR/frp-pi.img"
+  WORK_IMAGE="$IMPORT_DIR/$IMAGE_NAME"
   printf '准备临时副本：%s\n' "$source"
   case "$source" in
     *.img.xz)
@@ -324,7 +423,7 @@ mount_image() {
   local args=(--find --show --partscan)
   local options=ro,noload,nodev,nosuid
   if [[ "$mode" == rw ]]; then
-    [[ -n "$IMPORT_DIR" && "$WORK_IMAGE" == "$IMPORT_DIR/frp-pi.img" ]] ||
+    [[ -n "$IMPORT_DIR" && "$WORK_IMAGE" == "$IMPORT_DIR/$IMAGE_NAME" ]] ||
       die '拒绝读写挂载非临时副本。' '请通过打包向导重新导入。'
     options=rw,nodev,nosuid,noexec
   else
@@ -443,7 +542,11 @@ inspect_image() {
     else
       cmp_status=$?
       [[ "$cmp_status" == 1 ]] || die "无法比较镜像里的 $name。" '核对文件状态和磁盘 I/O。'
-      IMAGE_REASON="镜像内的 $name 与当前构建产物不一致。"
+      if [[ "$name" == frpc ]]; then
+        IMAGE_REASON='镜像内的 frpc 与本次选择的 FRPC 不一致。'
+      else
+        IMAGE_REASON="镜像内的 $name 与当前构建产物不一致。"
+      fi
       return 0
     fi
   done
@@ -575,9 +678,7 @@ check_validation_marker
 if [[ "$MODE" == --check && ! -e "$IMAGE" && ! -L "$IMAGE" ]]; then
   die "工作镜像不存在：$IMAGE" '运行打包向导准备镜像。'
 fi
-[[ -f "$FRPC" && -s "$FRPC" && ! -L "$FRPC" ]] ||
-  die "缺少有效的预置 FRPC：$FRPC" '补齐合法的 Linux arm64 FRPC 文件；脚本不会自行下载。'
-for command in sudo losetup udevadm lsblk mount mountpoint umount sha256sum xz python3 cmp flock awk; do
+for command in sudo losetup udevadm lsblk mount mountpoint umount sha256sum xz python3 cmp flock awk file; do
   command -v "$command" >/dev/null || die "缺少命令：$command" '按 README 第 0 节安装 Ubuntu 依赖。'
 done
 if [[ "$MODE" == pack ]]; then
@@ -588,8 +689,6 @@ if [[ "$MODE" == pack ]]; then
     aarch64) HOST_ARCH=arm64 ;;
     *) die '不支持当前宿主机架构。' '请使用 Linux amd64 或 arm64 宿主机。' ;;
   esac
-  command -v file >/dev/null || die '缺少 file 命令。' '按 README 第 0 节安装依赖。'
-  valid_elf "$FRPC" arm64 || die '预置 FRPC 不是可用的 arm64 ELF。' '补齐正确的 Linux arm64 FRPC。'
   mkdir -p -- "$BUILD"
 fi
 sudo -v || die '当前账号没有可用的 sudo 权限。' '检查账号和 sudo 配置。'
@@ -623,22 +722,24 @@ if [[ "$LOOP_BACKINGS" == *"$IMAGE (deleted)"* || "$LOOP_BACKINGS" == *"$BUILD/.
 fi
 
 if [[ "$MODE" == pack ]]; then
+  choose_frpc
   for name in "$INIT_NAME" "$STAGE_NAME" "$MANIFEST"; do safe_destination "$BUILD/$name"; done
   if check_build; then
-    menu '步骤 1/4：项目构建产物和 SHA256 已核验。' 1 '继续使用当前构建产物' '运行完整测试并重新构建'
+    menu '步骤 2/5：Go 构建产物和 SHA256 已核验。' 1 '继续使用当前构建产物' '运行完整测试并重新构建'
   else
-    menu '步骤 1/4：构建产物缺失、架构不匹配或 SHA256 清单未通过。' 2 '' '运行完整测试并构建'
+    menu '步骤 2/5：Go 构建产物缺失、架构不匹配或 SHA256 清单未通过。' 2 '' '运行完整测试并构建'
   fi
   if [[ "$CHOICE" == 2 ]]; then build_project; fi
 
   if (( HAS_IMAGE )); then
-    menu "步骤 2/4：工作镜像已存在：$IMAGE" 1 '检查并继续使用该工作镜像' '从指定源重新拷贝（新副本核验通过后替换）'
+    menu "步骤 3/5：工作镜像已存在：$IMAGE" 1 '检查并继续使用该工作镜像' '从指定源重新拷贝（新副本核验通过后替换）'
     if [[ "$CHOICE" == 2 ]]; then import_source; fi
   else
-    printf '\n步骤 2/4：准备新的工作镜像。\n'
+    printf '\n步骤 3/5：准备新的工作镜像。\n'
     import_source
   fi
 else
+  load_frpc_for_check
   [[ -f "$BUILD/$INIT_NAME" && -s "$BUILD/$INIT_NAME" && ! -L "$BUILD/$INIT_NAME" ]] ||
     die '缺少设备端构建产物，无法核对镜像。' '请先运行打包向导。'
 fi
@@ -650,15 +751,15 @@ if [[ "$MODE" == --check ]]; then
 else
   case "$IMAGE_STATE" in
     ready)
-      menu "步骤 3/4：$IMAGE_REASON" 1 '保留已有注入配置' '在副本上重新注入（允许替换托管内容）'
+      menu "步骤 4/5：$IMAGE_REASON" 1 '保留已有注入配置' '在副本上重新注入（允许替换托管内容）'
       if [[ "$CHOICE" == 2 ]]; then stage_copy yes; fi
       ;;
     fresh)
-      menu "步骤 3/4：$IMAGE_REASON" 2 '' '注入 FRP 配置'
+      menu "步骤 4/5：$IMAGE_REASON" 2 '' '注入 FRP 配置'
       stage_copy no
       ;;
     invalid)
-      menu "步骤 3/4：$IMAGE_REASON" 0 '' '在副本上重新注入（允许替换托管内容）'
+      menu "步骤 4/5：$IMAGE_REASON" 0 '' '在副本上重新注入（允许替换托管内容）'
       stage_copy yes
       ;;
   esac
@@ -666,17 +767,24 @@ fi
 printf '镜像配置已核验：%s\n' "$SERVER_BASE"
 release_rootfs
 check_validation_marker
+[[ "$(file_sha "$FRPC")" == "$FRPC_SHA" ]] ||
+  die '核验期间 FRPC 发生变化，未发布新镜像或 FRPC 缓存。' '停止并发修改后重试。'
 
+media_files=()
 if [[ "$WORK_IMAGE" != "$IMAGE" ]]; then
   if (( HAS_IMAGE )); then
-    [[ ! -L "$IMAGE" && "$IMAGE" -ef "/proc/$$/fd/9" ]] || die '原工作镜像路径已变化，未替换。' '停止并发镜像操作。'
     assert_no_mapping "$IMAGE"
-    mv -fT -- "$WORK_IMAGE" "$IMAGE" || die '无法替换工作镜像。' '检查 build/ 权限和文件系统。'
-  else
-    ln -T -- "$WORK_IMAGE" "$IMAGE" || die '无法发布新工作镜像；不会覆盖已有路径。' '核对 build/ 权限或并发操作。'
   fi
+  media_files+=("$IMAGE_NAME")
+fi
+if (( FRPC_PENDING )); then media_files+=("$FRPC_NAME" "$FRPC_SUM_NAME"); fi
+if (( ${#media_files[@]} )); then
+  # 镜像与 FRPC 一同发布，避免注入或发布失败使旧镜像失去匹配的缓存。
+  mkdir -- "$IMPORT_DIR/previous"
+  publish_set "$IMPORT_DIR" "$IMPORT_DIR/previous" "${media_files[@]}"
+  if [[ "$WORK_IMAGE" != "$IMAGE" ]]; then printf '已发布核验通过的工作镜像：%s\n' "$IMAGE"; fi
   WORK_IMAGE="$IMAGE"
-  printf '已发布核验通过的工作镜像：%s\n' "$IMAGE"
+  if (( FRPC_PENDING )); then printf '已发布 FRPC 缓存及 SHA256：%s\n' "$FRPC_CACHE"; fi
 fi
 
 IMAGE_SHA="$(file_sha "$IMAGE")"
@@ -685,7 +793,7 @@ if archive_matches; then
     printf '只读核验通过：镜像与压缩包一致。\n'
     exit 0
   fi
-  menu '步骤 4/4：已有压缩包和 SHA256 与工作镜像一致。' 1 '继续使用已有压缩包' '重新压缩并归档旧文件'
+  menu '步骤 5/5：已有压缩包和 SHA256 与工作镜像一致。' 1 '继续使用已有压缩包' '重新压缩并归档旧文件'
   if [[ "$CHOICE" == 1 ]]; then
     printf '直接复用：%s\n' "$ARCHIVE"
     exit 0
@@ -694,9 +802,9 @@ elif [[ "$MODE" == --check ]]; then
   die '压缩包缺失或校验结果与工作镜像不一致。' '运行打包向导生成或重建。'
 else
   if [[ -e "$ARCHIVE" || -e "$SUM_FILE" ]]; then
-    menu '步骤 4/4：已有压缩产物不完整或与当前工作镜像不一致。' 0 '' '重建并归档旧文件'
+    menu '步骤 5/5：已有压缩产物不完整或与当前工作镜像不一致。' 0 '' '重建并归档旧文件'
   else
-    menu '步骤 4/4：缺少压缩包。' 2 '' '生成压缩包及 SHA256'
+    menu '步骤 5/5：缺少压缩包。' 2 '' '生成压缩包及 SHA256'
   fi
 fi
 safe_destination "$ARCHIVE"

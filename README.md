@@ -74,7 +74,7 @@ go env GOOS GOARCH
 
 此外还需确认以下部署材料和服务：
 
-1. 准备 Raspberry Pi OS Lite **64 位 arm64** 镜像、microSD 卡，以及仓库中的 `assets/frpc-linux-arm64`。如替换 FRPC，必须仍是 Linux arm64 ELF。
+1. 准备 Raspberry Pi OS Lite **64 位 arm64** 镜像、microSD 卡，以及解压后的 **Linux arm64 FRPC 二进制**。向导会询问完整文件路径，不限定文件名或目录，也不会自动下载 FRPC。
 2. 按所选 Raspberry Pi OS 镜像支持的预配置方式，**另行准备一个已知密码或 SSH 公钥的管理账号，并配置设备网络**。本程序生成的随机账号密码不会打印，首次配置成功后临时凭证会删除；不要以它作为唯一登录入口。首次启动需要能访问配置服务器；如果 SSH/sudo 尚未安装，还需要可用的软件源。
 3. 准备设备可访问的、返回 **FRPC TOML** 的 HTTPS 配置服务。`-server-base` 只填源地址，例如 `https://config.example.com`（可含端口），不要填接口路径、查询参数或账号信息。私有 CA 可另备 PEM 文件，通过 `-ca-cert` 注入；客户端始终校验服务器证书。
 
@@ -82,13 +82,14 @@ go env GOOS GOARCH
 
 ## 1. 测试并构建两个程序
 
-**常规打包可由[第 3.1 节向导](#31-分阶段打包向导与只读预检)完成。** 向导会校验已有构建产物及 SHA256 清单，也可选择先跑完整测试再重新构建。下方保留手工命令，用于独立构建或排查测试错误。两种方式都需要预先准备 `assets/frpc-linux-arm64`，不会自动下载它。
+**常规打包可由[第 3.1 节向导](#31-分阶段打包向导与只读预检)完成。** 向导会校验已有构建产物及 SHA256 清单，也可选择先跑完整测试再重新构建。下方保留手工命令；把 `FRP_TEST_FRPC` 改为实际待注入的 FRPC 文件绝对路径。
 
 以下命令在 **Ubuntu 22.04.4 LTS 的 Bash** 中以普通用户运行，**不使用 `sudo`**。先将 `PROJECT_DIR` 改为本机项目根目录的绝对路径；第 0 节安装的 Go 位于当前用户目录。整个代码块使用 `set -e`，任一步失败就停止，不应跳过失败的测试直接构建或烧录。
 
 ```bash
 set -euo pipefail
 PROJECT_DIR=/opt/frp-init  # 修改为本机项目根目录
+export FRP_TEST_FRPC='/opt/downloads/frp-linux-arm64/frpc'  # 改为实际 FRPC 文件绝对路径
 cd "$PROJECT_DIR"
 test -x "$HOME/.local/opt/go1.27.5/bin/go"
 export PATH="$HOME/.local/opt/go1.27.5/bin:$PATH"
@@ -101,7 +102,7 @@ test -f go.mod
 test -f go.sum
 test -f cmd/frp-init/main.go
 test -f cmd/stage-image/main.go
-test -s assets/frpc-linux-arm64
+[[ "$FRP_TEST_FRPC" == /* && -f "$FRP_TEST_FRPC" && -r "$FRP_TEST_FRPC" && -s "$FRP_TEST_FRPC" ]]
 go version
 go env GOHOSTOS GOHOSTARCH GOOS GOARCH
 [[ "$(go env GOHOSTOS)" == linux ]]
@@ -126,12 +127,11 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
 CGO_ENABLED=0 GOOS=linux GOARCH="$HOST_ARCH" \
   go build -trimpath -o build/stage-image ./cmd/stage-image
 
-# 两个新建程序必须非空且可执行；预置 FRPC 只要求源文件非空。
+# 两个新建程序必须非空且可执行；FRPC 是单独提供的二进制。
 test -s build/frp-init-linux-arm64 && test -x build/frp-init-linux-arm64
 test -s build/stage-image && test -x build/stage-image
-test -s assets/frpc-linux-arm64
-file build/frp-init-linux-arm64 assets/frpc-linux-arm64 build/stage-image
-sha256sum build/frp-init-linux-arm64 assets/frpc-linux-arm64 build/stage-image \
+file build/frp-init-linux-arm64 "$FRP_TEST_FRPC" build/stage-image
+sha256sum build/frp-init-linux-arm64 build/stage-image \
   > build/build-artifacts.sha256
 sha256sum -c build/build-artifacts.sha256
 cat build/build-artifacts.sha256
@@ -139,7 +139,7 @@ cat build/build-artifacts.sha256
 
 `go mod download` 下载 `go.mod` 声明的依赖，`go mod verify` 校验已下载模块；普通测试验证功能，`-race` 测试检查并发数据竞争，`go vet` 执行静态检查。`-race` 需要 C 编译器，因此第 0 节已安装 `build-essential`；出现依赖下载、测试、竞争检测或静态检查错误时应先排查，不要继续使用旧的 `build/` 产物。
 
-`file` 的前两个结果应为 **Linux AArch64/arm64 ELF**，`build/stage-image` 应为当前 Ubuntu 宿主机架构的 Linux ELF。`sha256sum -c` 的三个结果都应为 `OK`，摘要清单保存在 `build/build-artifacts.sha256`。`assets/frpc-linux-arm64` 是仓库预置的 FRPC 程序，**不是**本节构建的第三个程序；注入工具会在镜像中将其设为可执行。非 arm64 宿主机不能直接运行设备端 `frp-init`，宿主机版 `stage-image` 也不能注入镜像。第 2 节将直接使用这两个构建产物及预置 FRPC；宿主机测试通过不等于真实树莓派验收。
+`file` 的前两个结果应为 **Linux AArch64/arm64 ELF**，`build/stage-image` 应为当前 Ubuntu 宿主机架构的 Linux ELF。`sha256sum -c` 的两个结果都应为 `OK`。`build/build-artifacts.sha256` 只记录 Go 产物；FRPC 不是本节编译的第三个程序。Go 测试会检查 `FRP_TEST_FRPC` 指定的二进制，注入工具会在镜像内将它设为可执行。非 arm64 宿主机不能直接运行设备端 `frp-init`，`stage-image` 本身也不会进入镜像。宿主机测试通过不等于真实树莓派验收。
 
 ## 2. 复制镜像、确认分区并注入
 
@@ -196,6 +196,7 @@ set -euo pipefail
   ROOTFS="$PWD/build/mnt"
   IMAGE="$PWD/build/frp-pi.img"
   SERVER_BASE='https://config.example.com'  # 改为已验证兼容的实际 HTTPS 源地址
+  FRPC_SOURCE='/opt/downloads/frp-linux-arm64/frpc'  # 改为实际 FRPC 文件绝对路径
   LOOP=""
 
   [[ -s "$IMAGE" ]] || {
@@ -204,7 +205,7 @@ set -euo pipefail
   }
   test -x build/stage-image
   test -s build/frp-init-linux-arm64
-  test -s assets/frpc-linux-arm64
+  [[ "$FRPC_SOURCE" == /* && -f "$FRPC_SOURCE" && -r "$FRPC_SOURCE" && -s "$FRPC_SOURCE" ]]
   [[ ! -L "$ROOTFS" ]] || { echo "挂载点不能是符号链接：$ROOTFS" >&2; exit 1; }
   if mountpoint -q "$ROOTFS"; then
     echo "挂载点已被占用：$ROOTFS" >&2
@@ -257,13 +258,13 @@ set -euo pipefail
   sudo ./build/stage-image \
     -rootfs "$ROOTFS" \
     -frp-init "$PWD/build/frp-init-linux-arm64" \
-    -frpc "$PWD/assets/frpc-linux-arm64" \
+    -frpc "$FRPC_SOURCE" \
     -server-base "$SERVER_BASE"
 
   sudo test -x "$ROOTFS/usr/local/bin/frp-init"
   sudo test -x "$ROOTFS/usr/local/bin/frpc"
   sudo cmp -s -- build/frp-init-linux-arm64 "$ROOTFS/usr/local/bin/frp-init"
-  sudo cmp -s -- assets/frpc-linux-arm64 "$ROOTFS/usr/local/bin/frpc"
+  sudo cmp -s -- "$FRPC_SOURCE" "$ROOTFS/usr/local/bin/frpc"
   sudo test -L "$ROOTFS/etc/systemd/system/multi-user.target.wants/frp-init-firstrun.service"
   [[ "$(sudo readlink "$ROOTFS/etc/systemd/system/multi-user.target.wants/frp-init-firstrun.service")" == '../frp-init-firstrun.service' ]]
   [[ "$(sudo stat -c '%a' "$ROOTFS/etc/frp-init/config.json")" == 600 ]]
@@ -354,14 +355,17 @@ fi
 
 | 阶段 | 操作 |
 | --- | --- |
-| **1. 项目构建** | 校验两个 Go 程序的架构、权限和 SHA256 清单，通过后默认复用。首次构建、清单不符或选择重建时，先下载和验证依赖，运行普通测试、`-race`、`go vet`，再编译并发布两个程序。任何测试失败都不会覆盖上一套产物。源代码有改动时，应选择重建。 |
-| **2. 工作镜像** | 已有 `build/frp-pi.img` 时，可继续使用或重新拷贝。新拷贝时请输入完整的 `.img` 或 `.img.xz` 绝对文件路径，例如 `/opt/images/raspios-arm64-lite.img.xz`，不加引号，支持路径中的空格。只处理临时副本；新镜像未验收前，不删除旧工作镜像。 |
-| **3. 注入配置** | 校验通过的镜像可直接复用或在副本上重新注入。未注入的镜像需填写配置；版本不符、缺文件或配置不合格时，必须显式选 `2` 重注入才会传 `-replace`。HTTPS 地址可回车沿用已有有效值，否则填写已联调的非占位 HTTPS 源地址。私有 CA 可回车保留已有有效证书、输入新 PEM 的绝对路径更换，或输入 `NONE` 明确移除。没有旧 CA 时，回车可跳过。 |
-| **4. 压缩校验** | 压缩包与当前镜像和摘要一致时，可复用或重新压缩；不一致时不可复用。新包通过完整性及解压摘要校验后才发布，旧包和摘要归档到 `build/.archive-时间-随机值/`。 |
+| **1. 选择 FRPC** | 首次输入解压后的 Linux arm64 FRPC 完整文件路径，例如 `/opt/downloads/frp-linux-arm64/frpc`。不加引号，支持空格，不接受目录或压缩包。已有通过 SHA256 校验的 FRPC 缓存时，回车复用，输入 `2` 重新选择。 |
+| **2. 项目构建** | 校验两个 Go 程序的架构、权限和 SHA256，通过后默认复用。首次构建、清单不符或选择重建时，先运行依赖校验、普通测试、`-race` 和 `go vet`，再编译。构建测试使用本次选定的 FRPC；只换 FRPC 无需重编译已核验的 Go 程序。 |
+| **3. 工作镜像** | 已有 `build/frp-pi.img` 时，可继续使用或重新拷贝。新拷贝时请输入 `.img` 或 `.img.xz` 的完整文件路径，例如 `/opt/images/raspios-arm64-lite.img.xz`，不加引号，支持空格。新副本未验收前，不删除旧镜像。 |
+| **4. 注入配置** | 校验通过的镜像可复用，也可在副本上重新注入。如果新 FRPC 与镜像内程序不同，必须重新注入。需替换托管内容时，须显式选 `2`。已有有效 HTTPS 地址可回车沿用，否则填写已联调的非占位地址。私有 CA 可回车保留，输入新 PEM 路径替换，或输入 `NONE` 移除；没有旧 CA 时可回车跳过。 |
+| **5. 压缩校验** | 压缩包与工作镜像一致时，可复用或重新压缩；不一致时不可复用。新包通过完整性及解压摘要校验后才发布，旧包和摘要归档到 `build/.archive-时间-随机值/`。 |
 
 脚本只向临时副本的**唯一标签为 `rootfs` 的 ext4 分区**写入，不修改源镜像。先核验注入结果、卸载、确认 loop 已释放，才发布或替换工作镜像；请在 `build/` 所在文件系统留出完整副本和新压缩包所需空间。若只在压缩阶段取消或失败，已核验的工作镜像会保留，但与它不匹配的旧压缩包无法通过烧录检查。交付文件为 `build/frp-pi.img.xz` 和 `build/frp-pi.img.xz.sha256`。打包会拒绝验证专用标记及占位地址；通过打包检查不等于配置服务联调通过。
 
-仅检查已生成文件；不询问、不构建、不导入、不注入：
+只有在工作镜像通过检查后，才在 `build/` 发布 `frpc-linux-arm64` 和 `frpc-linux-arm64.sha256`；在此之前取消或注入失败，保留原工作镜像和原 FRPC。手工注入后，运行向导并选择同一个 FRPC 文件，让缓存与镜像匹配。
+
+仅检查已生成文件；不询问、不构建、不导入、不注入，也不依赖当初输入的源路径。历史镜像在新版缓存尚不存在时仍可使用原 `assets/frpc-linux-arm64` 核验；如果缓存已存在但损坏，预检会失败，不会回退。
 
 ```bash
 if bash script/host/pack-image.sh --check; then
@@ -436,12 +440,12 @@ bash script/host/burn-image.sh --check
 
 | 输出或现象 | 处理方法 |
 | --- | --- |
-| `缺少有效的预置 FRPC` | 先将合法的 Linux arm64 FRPC 程序放到 `assets/frpc-linux-arm64`，再重新运行向导。 |
+| `找不到可用于核验镜像的 FRPC 缓存`、`FRPC 缓存或 SHA256 校验失败` | 运行打包向导，输入正确的 Linux arm64 FRPC 完整路径；如果缓存路径异常（例如符号链接），先人工核对并移走异常路径。 |
 | `工作镜像不存在` | 退出只读预检后，运行第 3.1 节的打包命令，输入源 `.img` 或 `.img.xz` 的完整路径。 |
 | `副本注入失败`、`源镜像解压失败` | 检查输出中的具体原因：构建产物、配置服务地址、CA、源文件完整性或磁盘空间。修复后重新运行第 3.1 节。 |
 | `rootfs 仍挂载`、`残留 loop`、`清理失败` | 使用 `findmnt -T build/mnt`、`sudo losetup -l -O NAME,BACK-FILE` 核对；只对本镜像映射先卸载、后释放 loop。不要解除其他镜像或系统 loop。 |
 | `验证专用镜像标记`、`占位地址` | 按第 2 节用真实且已验证兼容的 HTTPS 地址**完整挂载并重新注入**；已有托管内容不同时加 `-replace`。验收镜像配置后，人工归档验证标记，再重新打包。不要只删除标记。 |
-| `已有压缩产物不完整或与当前工作镜像不一致` | 核对镜像是否刚更新；在步骤 4 选 `2` 重建，旧文件在新包通过校验后归档。 |
+| `已有压缩产物不完整或与当前工作镜像不一致` | 核对镜像是否刚更新；在步骤 5 选 `2` 重建，旧文件在新包通过校验后归档。 |
 | `没有发现 USB 整盘` | 用 `lsblk -p -o PATH,TYPE,TRAN,SIZE,MODEL,SERIAL,MOUNTPOINTS` 和 `ls -l /dev/disk/by-id/usb-*` 核对读卡器、连接线和稳定链接；重新连接后按回车重扫。 |
 | `分区仍有挂载点` | 根据脚本列出的实际挂载点，人工核对后在另一个终端执行 `sudo umount <挂载点>`，回到脚本输入 `r` 刷新后重选。 |
 | `容量不足`、`写保护`、`目标变化` | 更换或重新插入介质，输入 `r` 刷新后重新选择并确认；不要复用之前的设备路径。 |

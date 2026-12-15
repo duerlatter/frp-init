@@ -22,7 +22,7 @@
 3. 在具备 C 编译器的 Linux 环境运行 `CGO_ENABLED=1 go test -race ./...`；涉及 Linux 专属行为时在 Linux 上执行对应测试，不能以 Windows 测试替代。
 4. 验证设备端交叉构建：`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o build/frp-init-linux-arm64 ./cmd/frp-init`。镜像注入端应构建为 Linux 宿主机架构，具体发布步骤见 `README.md`。
 
-当前工作区缺少 `assets/frpc-linux-arm64`，依赖该文件的测试会阻塞完整 `go test ./...`。可为定位其他问题单独跳过该用例，但必须明确报告完整测试未通过；发布前须恢复合法的 Linux arm64 FRPC 资产并重跑完整检查。
+打包向导会用 `FRP_TEST_FRPC` 将本次选定的 Linux arm64 FRPC 传给 Go 测试。独立运行测试时，显式指定绝对路径即可验证该产物；未指定且旧版 `assets/frpc-linux-arm64` 不存在时，只跳过外部 FRPC 产物测试，测试内置 ELF 样本不受影响。发布前须用实际待注入的二进制完成该验证。
 
 ## 3. Go 编码与测试约定
 

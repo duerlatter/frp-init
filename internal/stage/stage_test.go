@@ -147,9 +147,22 @@ func TestReadARM64RejectsTruncatedELF(t *testing.T) {
 	}
 }
 
-func TestBundledFRPCIsValidARM64(t *testing.T) {
-	if _, err := readARM64(filepath.Join("..", "..", "assets", "frpc-linux-arm64")); err != nil {
-		t.Fatal(err)
+func TestExternalFRPCIsValidARM64(t *testing.T) {
+	path, selected := os.LookupEnv("FRP_TEST_FRPC")
+	if selected {
+		if !filepath.IsAbs(path) {
+			t.Fatal("FRP_TEST_FRPC must be an absolute file path")
+		}
+	} else {
+		path = filepath.Join("..", "..", "assets", "frpc-linux-arm64")
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			t.Skip("no FRPC binary supplied; set FRP_TEST_FRPC to verify the release input")
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := readARM64(path); err != nil {
+		t.Fatalf("validate FRPC %q: %v", path, err)
 	}
 }
 
