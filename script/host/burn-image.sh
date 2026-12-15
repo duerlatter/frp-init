@@ -210,22 +210,28 @@ check_source() {
 
 media_layout() {
   local layout node type devno size start extra first=1
-  layout="$(lsblk -bnrpo PATH,TYPE,MAJ:MIN,SIZE,START "$TARGET_DISK")" ||
-    die '无法确认目标盘分区布局。' '检查 USB 连接或另选介质。'
-  while read -r node type devno size start extra; do
-    if [[ ! -b "$node" || ! "$devno" =~ ^[0-9]+:[0-9]+$ || ! "$size" =~ ^[1-9][0-9]*$ ]]; then
+  layout="$(lsblk -bnrpo PATH,TYPE,MAJ:MIN,SIZE "$TARGET_DISK")" ||
+    die '无法确认目标盘分区布局。' '检查 lsblk、USB 连接，或另选介质。'
+  while read -r node type devno size extra; do
+    if [[ ! -b "$node" || ! "$devno" =~ ^[0-9]+:[0-9]+$ || ! "$size" =~ ^[1-9][0-9]*$ || -n "$extra" ]]; then
       die '目标设备拓扑不完整。' '重新连接并核对目标，可用 lsblk 手工排查。'
     fi
     if (( first )); then
       [[ "$node" == "$TARGET_DISK" && "$type" == disk ]] ||
         die '无法确认目标整盘。' '重新选择 USB 整盘。'
+      start=-
       first=0
     else
       [[ "$type" == part ]] ||
         die '目标盘存在 LVM、RAID 或其他活动映射。' '不要在脚本内清理映射，请换用可独占的介质。'
+      # 旧版 lsblk 没有 START；直接读取同一分区的内核起始扇区。
+      if ! IFS= read -r start 2>/dev/null < "/sys/dev/block/$devno/start" ||
+        [[ ! "$start" =~ ^[0-9]+$ ]]; then
+        die "无法确认分区 $node（$devno）的起始扇区。" '核对 /sys/dev/block 中对应的 start 文件，重新连接并检查介质；不要跳过校验。'
+      fi
     fi
+    printf '%s %s %s %s %s\n' "$node" "$type" "$devno" "$size" "$start"
   done <<< "$layout"
-  printf '%s\n' "$layout"
 }
 
 check_media_layout() {
